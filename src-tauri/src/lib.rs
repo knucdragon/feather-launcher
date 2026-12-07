@@ -4,17 +4,19 @@
 //! - 구글 드라이브에서 설치 파일 받기 → SHA-256 검증 → 무인 설치
 //! - 제거(레지스트리의 제거 명령 실행)
 //! - 알림 영역(트레이) 상주·윈도 시작 시 자동 실행·1시간마다 새 버전 확인·윈도 알림
-//! - 런처 자체 업데이트: 받아서 무인 설치 → 끝나면 자동으로 다시 켜짐
+//! - 런처 자체 업데이트: 받아서 무인 설치 → 끝나면 자동으로 다시 켜짐(화면을 안 볼 때는 알아서)
+//! - 설치된 프로그램 실행, 실행 중이면 닫은 뒤 업데이트, 받기 취소·드라이브 대체 주소, 작업 기록
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::fs::OpenOptions;
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::menu::{CheckMenuItem, CheckMenuItemBuilder, MenuBuilder, MenuItem, MenuItemBuilder};
@@ -52,6 +54,8 @@ pub struct Installed {
     uninstall: Option<String>,
     quiet_uninstall: Option<String>,
     display_name: Option<String>,
+    /// 런처에서 바로 실행할 실행 파일 경로
+    exe_path: Option<String>,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -86,6 +90,8 @@ fn emit(app: &AppHandle, id: &str, phase: &str, received: u64, total: u64) {
 fn http() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .user_agent(concat!("FeatherLauncher/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(90))
         .build()
         .map_err(|e| e.to_string())
 }
@@ -144,6 +150,8 @@ struct UninstEntry {
     version: Option<String>,
     uninstall: Option<String>,
     quiet: Option<String>,
+    location: Option<String>,
+    icon: Option<String>,
 }
 
 #[cfg(windows)]
@@ -170,6 +178,8 @@ fn uninstall_entries() -> Vec<UninstEntry> {
                 version: k.get_value::<String, _>("DisplayVersion").ok(),
                 uninstall: k.get_value::<String, _>("UninstallString").ok(),
                 quiet: k.get_value::<String, _>("QuietUninstallString").ok(),
+                location: k.get_value::<String, _>("InstallLocation").ok(),
+                icon: k.get_value::<String, _>("DisplayIcon").ok(),
             });
         }
     }
@@ -210,6 +220,38 @@ fn match_entry<'a>(entries: &'a [UninstEntry], names: &[String]) -> Option<&'a U
         .or_else(|| entries.iter().find(|e| wanted.iter().any(|w| norm(&e.name).starts_with(w))))
 }
 
+/// detect.exe의 파일 이름(예: FeatherPDF.exe)
+fn exe_file_name(d: &Detect) -> Option<String> {
+    let e = expand_env(d.exe.as_ref()?);
+    e.rsplit(['\\', '/']).next().filter(|n| !n.is_empty()).map(String::from)
+}
+
+/// 실행 파일 찾기: 기본 설치 경로 → 설치 위치(InstallLocation) → 표시 아이콘(DisplayIcon)
+fn find_exe(d: &Detect, e: Option<&UninstEntry>) -> Option<PathBuf> {
+    if let Some(x) = &d.exe {
+        let p = PathBuf::from(expand_env(x));
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let e = e?;
+    if let (Some(loc), Some(name)) = (&e.location, exe_file_name(d)) {
+        let p = Path::new(loc.trim().trim_matches('"')).join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(icon) = &e.icon {
+        let s = icon.split(',').next().unwrap_or("").trim().trim_matches('"');
+        let low = s.to_lowercase();
+        let p = PathBuf::from(s);
+        if low.ends_with(".exe") && !low.contains("unins") && p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
 #[tauri::command]
 fn scan_installed(programs: Vec<ProgReq>) -> HashMap<String, Installed> {
     let entries = uninstall_entries();
@@ -217,7 +259,9 @@ fn scan_installed(programs: Vec<ProgReq>) -> HashMap<String, Installed> {
     for p in programs {
         let mut st = Installed::default();
         if let Some(d) = &p.detect {
-            if let Some(e) = match_entry(&entries, &d.names) {
+            let matched = match_entry(&entries, &d.names);
+            st.exe_path = find_exe(d, matched).map(|x| x.to_string_lossy().to_string());
+            if let Some(e) = matched {
                 st.installed = true;
                 st.version = e.version.clone();
                 st.uninstall = e.uninstall.clone();
@@ -231,12 +275,8 @@ fn scan_installed(programs: Vec<ProgReq>) -> HashMap<String, Installed> {
                     }
                 }
             }
-            if !st.installed {
-                if let Some(exe) = &d.exe {
-                    if Path::new(&expand_env(exe)).exists() {
-                        st.installed = true;
-                    }
-                }
+            if !st.installed && st.exe_path.is_some() {
+                st.installed = true;
             }
         }
         out.insert(p.id, st);
@@ -269,37 +309,79 @@ fn find_attr(html: &str, name: &str) -> Option<String> {
     Some(rest[v..v + end].to_string())
 }
 
-async fn open_drive_stream(client: &reqwest::Client, id: &str) -> Result<reqwest::Response, String> {
-    let base = format!("https://drive.usercontent.google.com/download?id={id}&export=download&confirm=t");
-    let res = client.get(&base).send().await.map_err(|e| format!("드라이브 연결 실패: {e}"))?;
-    let is_html = res
-        .headers()
+fn is_html(res: &reqwest::Response) -> bool {
+    res.headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(|v| v.starts_with("text/html"))
-        .unwrap_or(false);
-    if res.status().is_success() && !is_html {
-        return Ok(res);
-    }
-    // 큰 파일은 '바이러스 검사 불가' 확인 화면이 먼저 옴 → 화면 안의 uuid로 다시 요청
-    let html = res.text().await.unwrap_or_default();
-    if let Some(uuid) = find_attr(&html, "uuid") {
-        let res2 = client
-            .get(format!("{base}&uuid={uuid}"))
-            .send()
-            .await
-            .map_err(|e| format!("드라이브 연결 실패: {e}"))?;
-        let html2 = res2
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(|v| v.starts_with("text/html"))
-            .unwrap_or(false);
-        if res2.status().is_success() && !html2 {
-            return Ok(res2);
+        .unwrap_or(false)
+}
+
+fn looks_quota(html: &str) -> bool {
+    let l = html.to_lowercase();
+    l.contains("quota") || l.contains("too many users") || html.contains("할당량")
+}
+
+/// 드라이브에서 받기. 주소 두 곳을 차례로 시도하고, 큰 파일의 '바이러스 검사 불가' 확인 화면도 넘김.
+/// 실패 문구는 "DRIVE:"로 시작 → 화면에서 '드라이브에서 직접 받기' 단추를 보여 줌
+async fn open_drive_stream(client: &reqwest::Client, id: &str) -> Result<reqwest::Response, String> {
+    let bases = [
+        format!("https://drive.usercontent.google.com/download?id={id}&export=download&confirm=t"),
+        format!("https://drive.google.com/uc?export=download&id={id}&confirm=t"),
+    ];
+    let mut quota = false;
+    let mut last = String::new();
+    for base in bases.iter() {
+        match client.get(base).send().await {
+            Ok(res) => {
+                if res.status().is_success() && !is_html(&res) {
+                    return Ok(res);
+                }
+                let status = res.status().as_u16();
+                let html = res.text().await.unwrap_or_default();
+                quota |= looks_quota(&html);
+                if let Some(uuid) = find_attr(&html, "uuid") {
+                    if let Ok(r2) = client.get(format!("{base}&uuid={uuid}")).send().await {
+                        if r2.status().is_success() && !is_html(&r2) {
+                            return Ok(r2);
+                        }
+                        let h2 = r2.text().await.unwrap_or_default();
+                        quota |= looks_quota(&h2);
+                    }
+                }
+                last = format!("HTTP {status}");
+            }
+            Err(e) => last = e.to_string(),
         }
     }
-    Err("드라이브에서 파일을 받지 못함 — 잠시 뒤 다시 시도하거나 사이트에서 직접 받기".into())
+    if quota {
+        Err("DRIVE:드라이브 내려받기 한도를 넘음 — 잠시 뒤 다시 시도하거나 드라이브에서 직접 받기".into())
+    } else {
+        Err(format!("DRIVE:드라이브에서 파일을 받지 못함({last}) — 인터넷 연결 확인 뒤 다시 시도하거나 드라이브에서 직접 받기"))
+    }
+}
+
+/// 받는 중 '취소'
+static CANCEL: AtomicBool = AtomicBool::new(false);
+/// 설치·제거 작업 중(런처 자동 업데이트가 끼어들지 않게)
+static BUSY: AtomicBool = AtomicBool::new(false);
+
+struct BusyGuard;
+impl BusyGuard {
+    fn new() -> Self {
+        BUSY.store(true, AtomicOrdering::SeqCst);
+        BusyGuard
+    }
+}
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        BUSY.store(false, AtomicOrdering::SeqCst);
+    }
+}
+
+#[tauri::command]
+fn cancel_download() {
+    CANCEL.store(true, AtomicOrdering::SeqCst);
 }
 
 async fn download(app: &AppHandle, id: &str, v: &VersionReq) -> Result<PathBuf, String> {
@@ -315,6 +397,7 @@ async fn download(app: &AppHandle, id: &str, v: &VersionReq) -> Result<PathBuf, 
         return Ok(path);
     }
 
+    CANCEL.store(false, AtomicOrdering::SeqCst);
     let client = http()?;
     let res = open_drive_stream(&client, &v.drive).await?;
     let total = res.content_length().or(v.size).unwrap_or(0);
@@ -325,7 +408,12 @@ async fn download(app: &AppHandle, id: &str, v: &VersionReq) -> Result<PathBuf, 
     let mut last_emit: u64 = 0;
     let mut stream = res.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| format!("받는 중 끊김: {e}"))?;
+        if CANCEL.load(AtomicOrdering::SeqCst) {
+            drop(file);
+            let _ = std::fs::remove_file(&part);
+            return Err("내려받기를 취소함".into());
+        }
+        let chunk = chunk.map_err(|e| format!("DRIVE:받는 중 끊김({e}) — 다시 시도하거나 드라이브에서 직접 받기"))?;
         file.write_all(&chunk).map_err(|e| e.to_string())?;
         hasher.update(&chunk);
         received += chunk.len() as u64;
@@ -350,6 +438,17 @@ async fn download(app: &AppHandle, id: &str, v: &VersionReq) -> Result<PathBuf, 
 
 // ───────────────────────── 설치·제거 ─────────────────────────
 
+#[cfg(windows)]
+fn no_window(cmd: &mut Command) -> &mut Command {
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+}
+#[cfg(not(windows))]
+#[allow(dead_code)]
+fn no_window(cmd: &mut Command) -> &mut Command {
+    cmd
+}
+
 fn run_and_wait(program: &str, args: &[String]) -> Result<i32, String> {
     let status = Command::new(program)
         .args(args)
@@ -365,13 +464,27 @@ fn explain_code(kind: &str, code: i32) -> Result<i32, String> {
         ("msi", 1602) => Err("설치를 취소함".into()),
         ("msi", 1618) => Err("다른 설치가 진행 중 — 끝난 뒤 다시 시도".into()),
         ("msi", 1638) => Err("다른 버전이 이미 설치됨 — 먼저 제거한 뒤 설치".into()),
+        ("msi", 1603) => Err("설치 중 오류 — 프로그램이 켜져 있으면 닫고 다시 시도".into()),
+        ("msi", 1619) => Err("설치 파일을 열지 못함 — 다시 받아 설치".into()),
+        ("msi", 1625) => Err("회사 보안 정책으로 설치가 막힘 — 관리자에게 문의".into()),
+        ("msi", _) => Err(format!("설치 프로그램이 오류 코드 {code}로 끝남")),
+        (_, 1) => Err("설치를 취소함".into()),
+        (_, 2) => Err("설치 프로그램이 중간에 멈춤 — 다시 시도".into()),
         _ => Err(format!("설치 프로그램이 오류 코드 {code}로 끝남")),
     }
 }
 
 #[tauri::command]
 async fn install(app: AppHandle, id: String, ver: VersionReq) -> Result<i32, String> {
-    let path = download(&app, &id, &ver).await?;
+    let _busy = BusyGuard::new();
+    log(&app, &format!("설치 시작 {id} v{}", ver.version));
+    let path = match download(&app, &id, &ver).await {
+        Ok(p) => p,
+        Err(e) => {
+            log(&app, &format!("받기 실패 {id} v{}: {e}", ver.version));
+            return Err(e);
+        }
+    };
     emit(&app, &id, "install", 0, 0);
     let kind = ver.kind.clone();
     let args = ver.args.clone();
@@ -388,7 +501,15 @@ async fn install(app: AppHandle, id: String, ver: VersionReq) -> Result<i32, Str
     .await
     .map_err(|e| e.to_string())??;
     emit(&app, &id, "done", 0, 0);
-    explain_code(&ver.kind, code)
+    let r = explain_code(&ver.kind, code);
+    match &r {
+        Ok(_) => {
+            log(&app, &format!("설치 완료 {id} v{} (코드 {code})", ver.version));
+            let _ = std::fs::remove_file(&path); // 받은 설치 파일은 지워 디스크를 아낌
+        }
+        Err(e) => log(&app, &format!("설치 실패 {id} v{} (코드 {code}): {e}", ver.version)),
+    }
+    r
 }
 
 /// 레지스트리의 제거 명령 문자열을 실행 파일과 인수로 나눔
@@ -421,6 +542,8 @@ async fn uninstall(
     quiet: Option<String>,
     kind: Option<String>,
 ) -> Result<i32, String> {
+    let _busy = BusyGuard::new();
+    log(&app, &format!("제거 시작 {id}"));
     emit(&app, &id, "uninstall", 0, 0);
     let use_quiet = quiet.as_ref().map(|q| !q.trim().is_empty()).unwrap_or(false);
     let cmd = if use_quiet { quiet.unwrap() } else { uninstall };
@@ -450,22 +573,117 @@ async fn uninstall(
         .await
         .map_err(|e| e.to_string())??;
     emit(&app, &id, "done", 0, 0);
-    if is_msi {
+    let r = if is_msi {
         explain_code("msi", code)
     } else if code == 0 {
         Ok(0)
     } else {
         Err(format!("제거 프로그램이 오류 코드 {code}로 끝남"))
+    };
+    log(&app, &format!("제거 {} {id} (코드 {code})", if r.is_ok() { "완료" } else { "실패" }));
+    r
+}
+
+// ───────────────────────── 실행·실행 중 확인 ─────────────────────────
+
+/// 설치된 프로그램 실행(검색해서 찾은 실행 파일만)
+#[tauri::command]
+fn launch(app: AppHandle, id: String, detect: Option<Detect>) -> Result<(), String> {
+    let r = scan_installed(vec![ProgReq { id: id.clone(), detect }]);
+    let p = r
+        .get(&id)
+        .and_then(|i| i.exe_path.clone())
+        .ok_or("실행 파일을 찾지 못함 — ⋯ 메뉴에서 '최신 버전 다시 설치'")?;
+    let path = PathBuf::from(&p);
+    let mut cmd = Command::new(&path);
+    if let Some(dir) = path.parent() {
+        cmd.current_dir(dir);
     }
+    cmd.spawn().map_err(|e| format!("실행하지 못함: {e}"))?;
+    log(&app, &format!("실행 {id}"));
+    Ok(())
+}
+
+fn image_name(detect: &Option<Detect>) -> Option<String> {
+    detect.as_ref().and_then(exe_file_name)
+}
+
+#[cfg(windows)]
+fn running(image: &str) -> bool {
+    let filter = format!("IMAGENAME eq {image}");
+    let mut c = Command::new("tasklist");
+    no_window(&mut c).args(["/FI", filter.as_str(), "/FO", "CSV", "/NH"]);
+    match c.output() {
+        Ok(o) => String::from_utf8_lossy(&o.stdout)
+            .to_lowercase()
+            .contains(&format!("\"{}\"", image.to_lowercase())),
+        Err(_) => false,
+    }
+}
+#[cfg(not(windows))]
+fn running(_image: &str) -> bool {
+    false
+}
+
+/// 프로그램이 켜져 있는지(업데이트·제거 전에 확인)
+#[tauri::command]
+async fn is_running(detect: Option<Detect>) -> bool {
+    match image_name(&detect) {
+        Some(n) => tauri::async_runtime::spawn_blocking(move || running(&n)).await.unwrap_or(false),
+        None => false,
+    }
+}
+
+/// 프로그램 닫기: 먼저 '닫기' 요청(저장 묻는 창이 뜰 수 있음), force면 강제 종료. 10초 안에 닫히면 true
+#[tauri::command]
+async fn close_program(app: AppHandle, id: String, detect: Option<Detect>, force: bool) -> Result<bool, String> {
+    let Some(n) = image_name(&detect) else { return Ok(true) };
+    log(&app, &format!("닫기 요청 {id}{}", if force { " (강제)" } else { "" }));
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(windows)]
+        {
+            let mut c = Command::new("taskkill");
+            no_window(&mut c).args(["/IM", n.as_str()]);
+            if force {
+                c.arg("/F");
+            }
+            let _ = c.output();
+        }
+        for _ in 0..20 {
+            if !running(&n) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        !running(&n)
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// 런처 자신의 새 버전: 받아서 무인 설치(/P 진행 창만 표시)를 띄우고 런처는 닫음.
 /// 설치 프로그램은 /R 옵션으로 설치가 끝나면 런처를 다시 켬
 #[tauri::command]
 async fn self_update(app: AppHandle, ver: VersionReq) -> Result<(), String> {
-    let path = download(&app, "feather-launcher", &ver).await?;
-    let args = self_update_args(&ver.args);
-    emit(&app, "feather-launcher", "install", 0, 0);
+    run_self_update(&app, &ver, false).await
+}
+
+/// silent: 화면 없이 설치하고 알림 영역으로 다시 켬(런처 자동 업데이트)
+async fn run_self_update(app: &AppHandle, ver: &VersionReq, silent: bool) -> Result<(), String> {
+    log(app, &format!("런처 업데이트 시작 v{}{}", ver.version, if silent { " (자동)" } else { "" }));
+    let path = match download(app, "feather-launcher", ver).await {
+        Ok(p) => p,
+        Err(e) => {
+            log(app, &format!("런처 업데이트 받기 실패: {e}"));
+            return Err(e);
+        }
+    };
+    let args = if silent {
+        vec!["/S".to_string(), "/R".into(), "/ARGS".into(), "--background".into()]
+    } else {
+        self_update_args(&ver.args)
+    };
+    emit(app, "feather-launcher", "install", 0, 0);
     Command::new(&path)
         .args(&args)
         .spawn()
@@ -506,6 +724,79 @@ fn open_external(url: String) -> Result<(), String> {
         Command::new("xdg-open").arg(&url).spawn().map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+// ───────────────────────── 작업 기록 ─────────────────────────
+
+/// 유닉스 초 → 한국 시간 "YYYY-MM-DD HH:MM:SS"
+fn stamp_at(secs: u64) -> String {
+    let t = secs + 9 * 3600;
+    let days = (t / 86400) as i64;
+    let sod = t % 86400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}", sod / 3600, (sod % 3600) / 60, sod % 60)
+}
+
+fn log_path(app: &AppHandle) -> Option<PathBuf> {
+    app.path().app_local_data_dir().ok().map(|d| d.join("launcher.log"))
+}
+
+/// 설치·업데이트·오류를 기록(문제가 생겼을 때 원인 확인용, 512KB 넘으면 한 번 돌려씀)
+fn log(app: &AppHandle, msg: &str) {
+    let Some(p) = log_path(app) else { return };
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if std::fs::metadata(&p).map(|m| m.len() > 512 * 1024).unwrap_or(false) {
+        let _ = std::fs::rename(&p, p.with_extension("old.log"));
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&p) {
+        let _ = writeln!(f, "{} v{} {}", stamp_at(now_secs()), app.package_info().version, msg);
+    }
+}
+
+#[tauri::command]
+fn open_log_dir(app: AppHandle) -> Result<(), String> {
+    let p = log_path(&app).ok_or("기록 폴더를 찾지 못함")?;
+    let dir = p.parent().ok_or("기록 폴더를 찾지 못함")?.to_path_buf();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    {
+        Command::new("explorer").arg(&dir).spawn().map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new("xdg-open").arg(&dir).spawn().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// 받아 둔 설치 파일 정리: 받다 만 파일, 3일 지난 파일
+fn clean_work_dir() {
+    let Ok(dir) = work_dir() else { return };
+    let Ok(rd) = std::fs::read_dir(&dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .map(|d| d.as_secs() > 3 * 86400)
+            .unwrap_or(false);
+        let part = p.extension().map(|x| x == "part").unwrap_or(false);
+        if old || part {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
 }
 
 // ───────────────────────── 버전 비교 ─────────────────────────
@@ -559,6 +850,9 @@ struct Settings {
     /// 새 버전 윈도 알림 받기
     #[serde(default = "yes")]
     notify: bool,
+    /// 런처 새 버전은 화면을 안 볼 때 알아서 설치
+    #[serde(default = "yes")]
+    auto_self: bool,
     /// 이미 알고 있는 프로그램 id(새 프로그램 알림용)
     #[serde(default)]
     seen: Vec<String>,
@@ -586,6 +880,9 @@ struct Item {
     name: String,
     from: String,
     to: String,
+    /// 새 버전에서 바뀐 점(첫 줄)
+    #[serde(default)]
+    note: String,
 }
 
 #[derive(Serialize, Clone, Default, Debug)]
@@ -596,6 +893,9 @@ struct Summary {
     fresh: Vec<Item>,
     /// 런처 자신의 새 버전
     launcher: Option<String>,
+    launcher_note: String,
+    #[serde(skip)]
+    launcher_req: Option<VersionReq>,
     checked_at: u64,
 }
 
@@ -629,6 +929,7 @@ struct TrayItems {
 struct SettingsView {
     autostart: bool,
     notify: bool,
+    auto_self: bool,
     last_check: u64,
     updated_from: Option<String>,
     summary: Summary,
@@ -639,7 +940,7 @@ fn settings_view(app: &AppHandle) -> SettingsView {
     let s = st.settings.lock().unwrap().clone();
     let updated_from = st.updated_from.lock().unwrap().clone();
     let summary = st.summary.lock().unwrap().clone();
-    SettingsView { autostart: s.autostart, notify: s.notify, last_check: s.last_check, updated_from, summary }
+    SettingsView { autostart: s.autostart, notify: s.notify, auto_self: s.auto_self, last_check: s.last_check, updated_from, summary }
 }
 
 #[tauri::command]
@@ -662,12 +963,15 @@ fn apply_option(app: &AppHandle, key: &str, on: bool) -> Result<(), String> {
             st.settings.lock().unwrap().autostart = on;
         }
         "notify" => st.settings.lock().unwrap().notify = on,
+        "auto_self" => st.settings.lock().unwrap().auto_self = on,
         _ => return Err("알 수 없는 설정".into()),
     }
     st.save();
-    if let Some(items) = app.try_state::<TrayItems>() {
-        let item = if key == "autostart" { &items.auto } else { &items.notify };
-        let _ = item.set_checked(on);
+    if key == "autostart" || key == "notify" {
+        if let Some(items) = app.try_state::<TrayItems>() {
+            let item = if key == "autostart" { &items.auto } else { &items.notify };
+            let _ = item.set_checked(on);
+        }
     }
     let _ = app.emit("fl-settings", ());
     Ok(())
@@ -692,8 +996,10 @@ async fn check_catalog(app: &AppHandle) -> Result<Summary, String> {
     let progs = cat.get("programs").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     let cur = app.package_info().version.to_string();
     let mut reqs = Vec::new();
-    let mut meta: Vec<(String, String, String)> = Vec::new();
+    let mut meta: Vec<(String, String, String, String)> = Vec::new();
     let mut launcher = None;
+    let mut launcher_note = String::new();
+    let mut launcher_req = None;
     for p in &progs {
         let id = p["id"].as_str().unwrap_or("").to_string();
         if id.is_empty() {
@@ -704,6 +1010,8 @@ async fn check_catalog(app: &AppHandle) -> Result<Summary, String> {
             if let Some(l) = latest {
                 if cmp_ver(&l, &cur) == Ordering::Greater {
                     launcher = Some(l);
+                    launcher_note = first_note(&p["versions"][0]);
+                    launcher_req = serde_json::from_value::<VersionReq>(p["versions"][0].clone()).ok();
                 }
             }
             continue;
@@ -714,27 +1022,27 @@ async fn check_catalog(app: &AppHandle) -> Result<Summary, String> {
         let Some(latest) = latest else { continue };
         let detect: Option<Detect> = serde_json::from_value(p["detect"].clone()).unwrap_or(None);
         reqs.push(ProgReq { id: id.clone(), detect });
-        meta.push((id, p["name"].as_str().unwrap_or("").to_string(), latest));
+        meta.push((id, p["name"].as_str().unwrap_or("").to_string(), latest, first_note(&p["versions"][0])));
     }
     let ins = tauri::async_runtime::spawn_blocking(move || scan_installed(reqs))
         .await
         .map_err(|e| e.to_string())?;
 
     let st = app.state::<Shared>();
-    let mut sum = Summary { launcher, checked_at: now_secs(), ..Default::default() };
+    let mut sum = Summary { launcher, launcher_note, launcher_req, checked_at: now_secs(), ..Default::default() };
     {
         let mut s = st.settings.lock().unwrap();
         let first = s.seen.is_empty();
-        for (id, name, latest) in meta {
+        for (id, name, latest, note) in meta {
             if let Some(i) = ins.get(&id) {
                 if i.installed {
                     if let Some(v) = &i.version {
                         if cmp_ver(v, &latest) == Ordering::Less {
-                            sum.updates.push(Item { id: id.clone(), name: name.clone(), from: v.clone(), to: latest.clone() });
+                            sum.updates.push(Item { id: id.clone(), name: name.clone(), from: v.clone(), to: latest.clone(), note: note.clone() });
                         }
                     }
                 } else if !first && !s.seen.contains(&id) {
-                    sum.fresh.push(Item { id: id.clone(), name: name.clone(), from: String::new(), to: latest.clone() });
+                    sum.fresh.push(Item { id: id.clone(), name: name.clone(), from: String::new(), to: latest.clone(), note: note.clone() });
                 }
             }
             if !s.seen.contains(&id) {
@@ -746,6 +1054,15 @@ async fn check_catalog(app: &AppHandle) -> Result<Summary, String> {
     st.save();
     *st.summary.lock().unwrap() = sum.clone();
     Ok(sum)
+}
+
+/// catalog 버전 항목의 notes(문자열 또는 문자열 배열)에서 첫 줄
+fn first_note(v: &serde_json::Value) -> String {
+    match &v["notes"] {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(a) => a.first().and_then(|x| x.as_str()).unwrap_or("").to_string(),
+        _ => String::new(),
+    }
 }
 
 /// 같은 알림을 오늘 이미 했으면 false, 아니면 기록하고 true
@@ -792,7 +1109,7 @@ fn build_notes(s: &mut Settings, sum: &Summary, cur: &str, today: u64) -> Vec<No
             notes.push(Note {
                 title: format!("깃털 런처 새 버전 v{v}"),
                 line1: format!("지금 v{cur} · 업데이트하면 설치 뒤 자동으로 다시 켜짐"),
-                line2: String::new(),
+                line2: if sum.launcher_note.is_empty() { String::new() } else { format!("바뀐 점: {}", sum.launcher_note) },
                 buttons: vec![("지금 업데이트".into(), "self-update".into()), ("나중에".into(), "later".into())],
             });
         }
@@ -811,7 +1128,11 @@ fn build_notes(s: &mut Settings, sum: &Summary, cur: &str, today: u64) -> Vec<No
         notes.push(Note {
             title,
             line1: list_text(&upd, true),
-            line2: "깃털 런처에서 바로 업데이트할 수 있음".into(),
+            line2: if upd.len() == 1 && !upd[0].note.is_empty() {
+                format!("바뀐 점: {}", upd[0].note)
+            } else {
+                "깃털 런처에서 바로 업데이트할 수 있음".into()
+            },
             buttons: vec![
                 ((if upd.len() == 1 { "업데이트" } else { "모두 업데이트" }).into(), "update-all".into()),
                 ("열기".into(), "open".into()),
@@ -839,9 +1160,42 @@ async fn check_and_notify(app: &AppHandle) -> Result<Summary, String> {
     }
     let r = check_catalog(app).await;
     st.checking.store(false, AtomicOrdering::SeqCst);
-    let sum = r?;
+    let sum = match r {
+        Ok(s) => s,
+        Err(e) => {
+            log(app, &format!("새 버전 확인 실패: {e}"));
+            return Err(e);
+        }
+    };
+    log(
+        app,
+        &format!(
+            "새 버전 확인: 업데이트 {}개, 새 프로그램 {}개{}",
+            sum.updates.len(),
+            sum.fresh.len(),
+            sum.launcher.as_ref().map(|v| format!(", 런처 새 버전 v{v}")).unwrap_or_default()
+        ),
+    );
     update_tray(app, &sum);
     let _ = app.emit("fl-check", &sum);
+
+    // 런처 자동 업데이트: 창이 숨어 있고 다른 설치 작업이 없을 때, 같은 버전은 하루 한 번만 시도
+    if let (Some(v), Some(req)) = (&sum.launcher, &sum.launcher_req) {
+        let hidden = !app
+            .get_webview_window("main")
+            .map(|w| w.is_visible().unwrap_or(false))
+            .unwrap_or(false);
+        let go = {
+            let mut s = st.settings.lock().unwrap();
+            s.auto_self && hidden && !BUSY.load(AtomicOrdering::SeqCst) && mark(&mut s, &format!("auto-self@{v}"), day_no())
+        };
+        if go {
+            st.save();
+            if run_self_update(app, req, true).await.is_ok() {
+                return Ok(sum);
+            }
+        }
+    }
 
     // 창을 보고 있으면 화면에 이미 보이므로 알림은 띄우지 않음(기록만 함)
     let watching = app
@@ -1114,6 +1468,29 @@ pub fn run() {
                     let _ = w.set_focus();
                 }
             }
+            clean_work_dir();
+            log(&handle, &format!("시작{}", if background { " (알림 영역)" } else { "" }));
+            // 알림 영역에서 조용히 업데이트된 뒤 다시 켜졌으면 알려 줌
+            let (just_updated, notify_on) = {
+                let st = handle.state::<Shared>();
+                let u = st.updated_from.lock().unwrap().clone();
+                let n = st.settings.lock().unwrap().notify;
+                (u, n)
+            };
+            if let Some(from) = just_updated {
+                log(&handle, &format!("v{from}에서 업데이트됨"));
+                if background && notify_on {
+                    show_note(
+                        &handle,
+                        Note {
+                            title: format!("깃털 런처가 v{}로 업데이트됨", handle.package_info().version),
+                            line1: format!("이전 v{from} · 알림 영역에서 계속 실행 중"),
+                            line2: String::new(),
+                            buttons: vec![("열기".into(), "open".into())],
+                        },
+                    );
+                }
+            }
             spawn_checker(handle);
             Ok(())
         })
@@ -1156,7 +1533,12 @@ pub fn run() {
             open_external,
             get_settings,
             set_option,
-            check_now
+            check_now,
+            launch,
+            is_running,
+            close_program,
+            cancel_download,
+            open_log_dir
         ])
         .run(tauri::generate_context!())
         .expect("깃털 런처를 시작하지 못함");
@@ -1180,8 +1562,8 @@ mod tests {
     #[test]
     fn match_names() {
         let e = vec![
-            UninstEntry { name: "깃털 PDF".into(), version: Some("0.4.2".into()), uninstall: None, quiet: None },
-            UninstEntry { name: "깃털 플레이어".into(), version: Some("0.4.0".into()), uninstall: None, quiet: None },
+            UninstEntry { name: "깃털 PDF".into(), version: Some("0.4.2".into()), uninstall: None, quiet: None, location: None, icon: None },
+            UninstEntry { name: "깃털 플레이어".into(), version: Some("0.4.0".into()), uninstall: None, quiet: None, location: None, icon: None },
         ];
         assert_eq!(match_entry(&e, &["깃털PDF".into()]).unwrap().version.as_deref(), Some("0.4.2"));
         assert!(match_entry(&e, &["깃털 브라우저".into()]).is_none());
@@ -1203,18 +1585,51 @@ mod tests {
     fn notes_once_a_day() {
         let mut s = Settings::default();
         let sum = Summary {
-            updates: vec![Item { id: "feather-pdf".into(), name: "깃털 PDF".into(), from: "0.4.1".into(), to: "0.4.2".into() }],
-            fresh: vec![Item { id: "feather-view".into(), name: "깃털뷰".into(), from: String::new(), to: "0.5.0".into() }],
+            updates: vec![Item { id: "feather-pdf".into(), name: "깃털 PDF".into(), from: "0.4.1".into(), to: "0.4.2".into(), note: "형광펜 추가".into() }],
+            fresh: vec![Item { id: "feather-view".into(), name: "깃털뷰".into(), from: String::new(), to: "0.5.0".into(), note: String::new() }],
             launcher: Some("0.2.1".into()),
+            launcher_note: String::new(),
+            launcher_req: None,
             checked_at: 0,
         };
         let n = build_notes(&mut s, &sum, "0.2.0", 100);
         assert_eq!(n.len(), 3);
         assert!(n[0].title.contains("v0.2.1"));
         assert!(n[1].line1.contains("v0.4.1 → v0.4.2"));
+        assert!(n[1].line2.contains("형광펜 추가"));
         assert_eq!(build_notes(&mut s, &sum, "0.2.0", 100).len(), 0);
         assert_eq!(build_notes(&mut s, &sum, "0.2.0", 101).len(), 3);
-        assert!(s.autostart && s.notify);
+        assert!(s.autostart && s.notify && s.auto_self);
+    }
+    #[test]
+    fn stamps() {
+        assert_eq!(stamp_at(0), "1970-01-01 09:00:00");
+        assert_eq!(stamp_at(1_796_631_125), "2026-12-07 17:12:05");
+        assert_eq!(stamp_at(951_782_400), "2000-02-29 09:00:00");
+    }
+    #[test]
+    fn notes_field() {
+        let v: serde_json::Value = serde_json::json!({"notes": ["빠른 미리보기", "퀵메뉴"]});
+        assert_eq!(first_note(&v), "빠른 미리보기");
+        assert_eq!(first_note(&serde_json::json!({"notes": "한 줄"})), "한 줄");
+        assert_eq!(first_note(&serde_json::json!({})), "");
+    }
+    #[test]
+    fn find_exe_paths() {
+        let dir = std::env::temp_dir().join("fl-test-exe");
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("FeatherX.exe");
+        std::fs::write(&exe, b"x").unwrap();
+        let d = Detect { names: vec![], exe: Some(r"%LOCALAPPDATA%\Programs\FeatherX\FeatherX.exe".into()), reg_version: None };
+        let e = UninstEntry { name: "x".into(), version: None, uninstall: None, quiet: None, location: Some(dir.to_string_lossy().to_string()), icon: None };
+        assert_eq!(find_exe(&d, Some(&e)), Some(exe.clone()));
+        let e2 = UninstEntry { location: None, icon: Some(format!("\"{}\",0", exe.display())), ..e.clone() };
+        assert_eq!(find_exe(&d, Some(&e2)), Some(exe));
+    }
+    #[test]
+    fn quota_page() {
+        assert!(looks_quota("<title>Google Drive - Quota exceeded</title>"));
+        assert!(!looks_quota("<html>virus scan warning</html>"));
     }
     #[test]
     fn uuid_attr() {
