@@ -4,7 +4,7 @@ const CATALOG_URL = "https://knucdragon.github.io/featherx/catalog.json";
 const T = window.__TAURI__;
 const invoke = (cmd, args) => T ? T.core.invoke(cmd, args) : Promise.reject("Tauri 환경이 아님");
 
-const st = { cat: null, progs: [], self: null, ins: {}, busy: null, prog: {}, filter: "all", appVer: "", checkedAt: null };
+const st = { cat: null, progs: [], self: null, ins: {}, busy: null, prog: {}, filter: "all", appVer: "", checkedAt: null, opt: null, selfBusy: false };
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const mb = n => n ? (n / 1048576).toFixed(n >= 104857600 ? 0 : 1) + "MB" : "";
@@ -23,6 +23,10 @@ const status = p => {
   if (!i.version) return "unknown";
   return cmp(i.version, latest(p).version) < 0 ? "update" : "ok";
 };
+// 처음 올라온 지 14일 안 된 프로그램은 '새 프로그램' 표시
+const day = s => { const m = String(s || "").match(/(\d{4})\D(\d{1,2})\D(\d{1,2})/); return m ? new Date(+m[1], +m[2] - 1, +m[3]) : null; };
+const isNew = p => { const vs = p.versions || []; const d = vs.length && day(vs[vs.length - 1].date); return !!d && Date.now() - d < 14 * 864e5; };
+const hm = t => new Date(t).toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit" });
 const req = v => ({ version: v.version, type: v.type, args: v.args || [], sha256: v.sha256, drive: v.drive, size: v.size || null });
 
 function toast(msg, err) {
@@ -62,6 +66,7 @@ function row(p) {
   const tags = [];
   if (s === "soon") tags.push(`<span class="tag upd">준비 중</span>`);
   else {
+    if (!i.installed && isNew(p)) tags.push(`<span class="tag upd">새 프로그램</span>`);
     if (i.installed) tags.push(`<span class="tag cur">설치됨${i.version ? " v" + esc(i.version) : ""}</span>`);
     if (s === "update" || s === "none" || s === "unknown") tags.push(`<span class="tag ${s === "update" ? "upd" : "new"}">최신 v${esc(L.version)}</span>`);
     if (s === "ok") tags.push(`<span class="tag ok">최신 상태</span>`);
@@ -101,8 +106,10 @@ function render() {
   const sl = st.self && latest(st.self);
   const selfNew = sl && st.appVer && cmp(sl.version, st.appVer) > 0;
   $("#selfBanner").hidden = !selfNew;
-  if (selfNew) $("#selfText").textContent = `깃털 런처 새 버전 v${sl.version} — 지금 v${st.appVer}`;
+  if (selfNew) $("#selfText").textContent = `깃털 런처 새 버전 v${sl.version} — 지금 v${st.appVer} · 업데이트하면 설치 뒤 자동으로 다시 켜짐`;
+  $("#selfBtn").disabled = st.selfBusy || !!st.busy;
   $("#ver").textContent = st.appVer ? `깃털 런처 v${st.appVer}` : "";
+  $("#watch").innerHTML = st.opt ? (st.opt.notify ? `<i class="tf">🔔</i> 1시간마다 새 버전 확인·알림` : "새 버전 알림 꺼짐") : "";
   $("#catDate").textContent = st.cat?.updated ? `목록 갱신 ${st.cat.updated}` : "";
   if (st.busy) paintProgress(st.busy);
 }
@@ -232,20 +239,73 @@ document.querySelectorAll(".chip").forEach(c => c.addEventListener("click", () =
 }));
 $("#refresh").addEventListener("click", () => { if (!st.busy) load(); });
 $("#updAll").addEventListener("click", () => { if (!st.busy) updateAll(); });
-$("#selfBtn").addEventListener("click", async () => {
-  const v = latest(st.self); if (!v || st.busy) return;
-  $("#selfBtn").disabled = true; $("#selfBtn").textContent = "받는 중…";
+async function selfUpdate() {
+  const v = st.self && latest(st.self);
+  if (!v || st.busy || st.selfBusy) return;
+  if (!(st.appVer && cmp(v.version, st.appVer) > 0)) { toast("깃털 런처가 이미 최신 상태임"); return; }
+  st.selfBusy = true; render();
+  $("#selfBtn").textContent = "받는 중…";
+  const off = T ? await T.event.listen("fl-progress", ev => {
+    const p = ev.payload; if (p.id !== "feather-launcher") return;
+    $("#selfBtn").textContent = p.phase === "install" ? "설치 중… 곧 다시 켜짐" : p.total ? `받는 중 ${Math.round(p.received / p.total * 100)}%` : "받는 중…";
+  }) : null;
   try { await invoke("self_update", { ver: req(v) }); }
-  catch (e) { toast(String(e), true); $("#selfBtn").disabled = false; $("#selfBtn").textContent = "런처 업데이트"; }
-});
+  catch (e) { toast(String(e), true); st.selfBusy = false; $("#selfBtn").textContent = "지금 업데이트"; render(); }
+  finally { if (off) off(); }
+}
+$("#selfBtn").addEventListener("click", selfUpdate);
+
+// ───────── 설정(자동 실행·알림) ─────────
+async function loadOpt() {
+  try {
+    st.opt = await invoke("get_settings");
+    if (st.opt.updated_from) { toast(`깃털 런처 v${st.opt.updated_from} → v${st.appVer || ""} 업데이트 완료`); st.opt.updated_from = null; }
+  } catch (_) {}
+  render();
+}
+function openSettings() {
+  const o = st.opt || { autostart: true, notify: true, last_check: 0 };
+  const s = dialog(`<h2>깃털 런처 설정</h2>
+    <label class="opt"><input type="checkbox" class="sw" id="optAuto" ${o.autostart ? "checked" : ""}><span><b>윈도 시작할 때 켜기</b><small>알림 영역에서 조용히 실행 — 새 버전 알림을 받으려면 켜 두기</small></span></label>
+    <label class="opt"><input type="checkbox" class="sw" id="optNotify" ${o.notify ? "checked" : ""}><span><b>새 버전 알림 받기</b><small>1시간마다 목록을 확인해 설치한 프로그램의 새 버전, 새로 올라온 프로그램, 깃털 런처 새 버전을 윈도 알림으로 알려 줌(같은 내용은 하루 한 번)</small></span></label>
+    <div class="dnote">창을 닫아도 알림 영역(작업 표시줄 오른쪽)에서 계속 실행됨 · 완전히 끄려면 깃털 아이콘 오른쪽 클릭 > 깃털 런처 종료${o.last_check ? `<br>마지막 확인 ${hm(o.last_check * 1000)}` : ""}</div>
+    <div class="dact"><button class="btn ghost" data-check>지금 확인</button><button class="btn" data-close>닫기</button></div>`);
+  const set = async (key, el) => {
+    try { st.opt = await invoke("set_option", { key, on: el.checked }); render(); }
+    catch (e) { el.checked = !el.checked; toast(String(e), true); }
+  };
+  s.querySelector("#optAuto").addEventListener("change", e => set("autostart", e.target));
+  s.querySelector("#optNotify").addEventListener("change", e => set("notify", e.target));
+  s.querySelector("[data-check]").addEventListener("click", async e => {
+    e.target.disabled = true; e.target.textContent = "확인 중…";
+    try { await invoke("check_now"); await loadOpt(); await load(); toast("새 버전 확인 완료"); }
+    catch (err) { toast(String(err), true); }
+    s.remove();
+  });
+}
+$("#settings").addEventListener("click", openSettings);
+
+// 알림·알림 영역 메뉴에서 고른 동작
+async function onAction(a) {
+  if (st.busy || st.selfBusy) return;
+  if (!st.cat || !st.checkedAt || Date.now() - st.checkedAt > 60000) await load();
+  if (a === "update-all") updateAll();
+  if (a === "self-update") selfUpdate();
+}
 document.addEventListener("click", e => { if (!e.target.closest(".menu,.more")) document.querySelectorAll(".menu").forEach(m => m.remove()); });
 document.addEventListener("keydown", e => {
   if (e.key === "F5") { e.preventDefault(); if (!st.busy) load(); }
   if (e.key === "Escape") closeMenu();
 });
-if (T) T.event.listen("fl-progress", ev => { const p = ev.payload; st.prog[p.id] = p; if (st.busy === p.id) paintProgress(p.id); });
+if (T) {
+  T.event.listen("fl-progress", ev => { const p = ev.payload; st.prog[p.id] = p; if (st.busy === p.id) paintProgress(p.id); });
+  // 백그라운드 확인 결과가 오면 목록을 새로 그림
+  T.event.listen("fl-check", () => { if (!st.busy && !st.selfBusy) { load(); loadOpt(); } });
+  T.event.listen("fl-settings", () => loadOpt());
+  T.event.listen("fl-action", ev => onAction(ev.payload));
+}
 // 창을 다시 볼 때 30분이 지났으면 목록 다시 확인
 document.addEventListener("visibilitychange", () => { if (!document.hidden && !st.busy && st.checkedAt && Date.now() - st.checkedAt > 1800000) load(); });
 
-load();
+load().then(loadOpt);
 }

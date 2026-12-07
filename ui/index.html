@@ -92,6 +92,15 @@ button:focus-visible{outline:3px solid var(--coral);outline-offset:2px}
 .vrow .sp{flex:1}
 .vrow .btn{min-width:0;min-height:36px;padding:0 12px;font-size:14px}
 .dact{display:flex;justify-content:flex-end;gap:8px}
+.opt{display:grid;grid-template-columns:auto minmax(0,1fr);gap:12px;align-items:start;padding:14px;border:1px solid var(--line);border-radius:14px;cursor:pointer}
+.opt b{display:block;font-weight:700}
+.opt small{display:block;color:var(--mute);font-size:13px;margin-top:2px}
+.sw{appearance:none;-webkit-appearance:none;width:44px;height:26px;border-radius:99px;background:var(--line);position:relative;margin:0;cursor:pointer;transition:background .15s}
+.sw::after{content:"";position:absolute;top:3px;left:3px;width:20px;height:20px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.25);transition:transform .15s}
+.sw:checked{background:var(--blue)}
+.sw:checked::after{transform:translateX(18px)}
+.sw:focus-visible{outline:3px solid var(--coral);outline-offset:2px}
+.dnote{font-size:13px;color:var(--mute);background:var(--soft);border-radius:12px;padding:10px 12px}
 .toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);z-index:40;background:#121826;color:#fff;padding:12px 18px;border-radius:12px;font-weight:600;max-width:80vw;box-shadow:0 10px 24px rgba(0,0,0,.25)}
 .toast.err{background:var(--coral)}
 
@@ -109,10 +118,11 @@ button:focus-visible{outline:3px solid var(--coral);outline-offset:2px}
     <div class="brand"><i class="tf">🪶</i><div><h1>깃털 런처</h1><small>가볍고 빠른 깃털x 업무 프로그램</small></div></div>
     <div class="sp"></div>
     <button class="hbtn" id="refresh" title="목록 다시 확인 (F5)"><i class="tf">🔄</i>새로 고침</button>
+    <button class="hbtn" id="settings" title="자동 실행·알림 설정"><i class="tf">⚙️</i>설정</button>
     <button class="hbtn solid" id="updAll" hidden><i class="tf">⬇️</i>모두 업데이트 <b id="updN"></b></button>
   </header>
   <div>
-    <div class="banner" id="selfBanner" hidden><i class="tf">✨</i><span id="selfText"></span><span class="sp"></span><button id="selfBtn">런처 업데이트</button></div>
+    <div class="banner" id="selfBanner" hidden><i class="tf">✨</i><span id="selfText"></span><span class="sp"></span><button id="selfBtn">지금 업데이트</button></div>
     <div class="bar" role="toolbar" aria-label="보기">
       <button class="chip" data-f="all" aria-pressed="true">전체 <b id="nAll">0</b></button>
       <button class="chip" data-f="installed" aria-pressed="false">설치됨 <b id="nIns">0</b></button>
@@ -121,7 +131,7 @@ button:focus-visible{outline:3px solid var(--coral);outline-offset:2px}
     </div>
   </div>
   <main class="list" id="list" aria-live="polite"><div class="empty"><i class="tf">🪶</i>목록 불러오는 중…</div></main>
-  <footer class="foot"><span id="ver"></span><span id="catDate"></span><span>설치 파일은 받은 뒤 검증값(SHA-256)을 확인하고 설치함</span></footer>
+  <footer class="foot"><span id="ver"></span><span id="catDate"></span><span id="watch"></span><span>설치 파일은 받은 뒤 검증값(SHA-256)을 확인하고 설치함</span></footer>
 </div>
 <script src="app.js"></script>
 </body>
