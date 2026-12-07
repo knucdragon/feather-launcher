@@ -1,0 +1,251 @@
+// 깃털 런처 화면
+{
+const CATALOG_URL = "https://knucdragon.github.io/featherx/catalog.json";
+const T = window.__TAURI__;
+const invoke = (cmd, args) => T ? T.core.invoke(cmd, args) : Promise.reject("Tauri 환경이 아님");
+
+const st = { cat: null, progs: [], self: null, ins: {}, busy: null, prog: {}, filter: "all", appVer: "", checkedAt: null };
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const mb = n => n ? (n / 1048576).toFixed(n >= 104857600 ? 0 : 1) + "MB" : "";
+
+// 버전 비교: "0.11.7" > "0.4.2" 처럼 숫자 단위로
+const cmp = (a, b) => {
+  const pa = String(a).split(/[.\-]/).map(x => parseInt(x, 10) || 0), pb = String(b).split(/[.\-]/).map(x => parseInt(x, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) { const d = (pa[i] || 0) - (pb[i] || 0); if (d) return d > 0 ? 1 : -1; }
+  return 0;
+};
+const latest = p => (p.versions || [])[0];
+const status = p => {
+  if (p.soon || !latest(p)) return "soon";
+  const i = st.ins[p.id];
+  if (!i || !i.installed) return "none";
+  if (!i.version) return "unknown";
+  return cmp(i.version, latest(p).version) < 0 ? "update" : "ok";
+};
+const req = v => ({ version: v.version, type: v.type, args: v.args || [], sha256: v.sha256, drive: v.drive, size: v.size || null });
+
+function toast(msg, err) {
+  const t = document.createElement("div");
+  t.className = "toast" + (err ? " err" : "");
+  t.textContent = msg;
+  document.body.appendChild(t);
+  setTimeout(() => t.remove(), err ? 6000 : 3200);
+}
+
+// ───────── 불러오기 ─────────
+async function load() {
+  $("#status").textContent = "목록 확인 중…";
+  try {
+    st.appVer = st.appVer || await invoke("app_version");
+    st.cat = await invoke("fetch_catalog", { url: CATALOG_URL });
+    st.progs = (st.cat.programs || []).filter(p => !p.self);
+    st.self = (st.cat.programs || []).find(p => p.self) || null;
+    await scan();
+    st.checkedAt = new Date();
+    $("#status").textContent = "목록 확인 " + st.checkedAt.toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit" });
+  } catch (e) {
+    $("#status").textContent = "목록을 받지 못함";
+    if (!st.cat) $("#list").innerHTML = `<div class="empty"><i class="tf">⚠️</i>목록을 받지 못함 — 인터넷 연결 확인 뒤 ‘새로 고침’<br><small>${esc(e)}</small></div>`;
+    toast(String(e), true);
+  }
+  render();
+}
+async function scan() {
+  const programs = st.progs.filter(p => !p.soon).map(p => ({ id: p.id, detect: p.detect || null }));
+  st.ins = await invoke("scan_installed", { programs });
+}
+
+// ───────── 그리기 ─────────
+function row(p) {
+  const s = status(p), i = st.ins[p.id] || {}, L = latest(p);
+  const tags = [];
+  if (s === "soon") tags.push(`<span class="tag upd">준비 중</span>`);
+  else {
+    if (i.installed) tags.push(`<span class="tag cur">설치됨${i.version ? " v" + esc(i.version) : ""}</span>`);
+    if (s === "update" || s === "none" || s === "unknown") tags.push(`<span class="tag ${s === "update" ? "upd" : "new"}">최신 v${esc(L.version)}</span>`);
+    if (s === "ok") tags.push(`<span class="tag ok">최신 상태</span>`);
+  }
+  const busy = st.busy === p.id, locked = !!st.busy;
+  let main = "";
+  if (s === "none") main = `<button class="btn" data-a="install" ${locked ? "disabled" : ""}><i class="tf">⬇️</i>설치</button>`;
+  else if (s === "update") main = `<button class="btn upd" data-a="install" ${locked ? "disabled" : ""}><i class="tf">🔄</i>업데이트</button>`;
+  else if (s === "unknown") main = `<button class="btn ghost" data-a="install" ${locked ? "disabled" : ""}>최신으로 설치</button>`;
+  else if (s === "ok") main = `<button class="btn ghost" disabled><i class="tf">✅</i>최신</button>`;
+  const more = s === "soon" ? "" : `<button class="more" data-a="more" aria-label="${esc(p.name)} 더 보기" ${locked ? "disabled" : ""}>⋯</button>`;
+  const meta = L ? `${mb(L.size)} · ${esc(L.date || "")}` : "";
+  return `<article class="row ${s === "soon" ? "soon" : ""} ${busy ? "busy" : ""}" data-id="${esc(p.id)}">
+    <div class="ic"><i class="tf">${esc(p.icon || "🪶")}</i></div>
+    <div class="nm"><h3>${esc(p.name)}</h3>${tags.join("")}</div>
+    <div class="act">${main}${more}</div>
+    <div class="desc">${esc(p.desc || "")}${meta ? ` <span style="opacity:.8">· ${meta}</span>` : ""}</div>
+    <ul class="feat">${(p.features || []).map(f => `<li>${esc(f)}</li>`).join("")}</ul>
+    <div class="prog"><div class="track"><div class="fill"></div></div><div class="ptxt">준비 중…</div></div>
+  </article>`;
+}
+function render() {
+  const all = st.progs, ins = all.filter(p => st.ins[p.id]?.installed), upd = all.filter(p => status(p) === "update");
+  $("#nAll").textContent = all.filter(p => !p.soon).length;
+  $("#nIns").textContent = ins.length;
+  $("#nUpd").textContent = upd.length;
+  $("#updAll").hidden = upd.length === 0;
+  $("#updN").textContent = upd.length;
+  $("#updAll").disabled = !!st.busy;
+  $("#refresh").disabled = !!st.busy;
+  let list = st.filter === "installed" ? ins : st.filter === "update" ? upd : all;
+  if (st.cat) {
+    $("#list").innerHTML = list.length ? list.map(row).join("")
+      : `<div class="empty"><i class="tf">${st.filter === "update" ? "✅" : "📦"}</i>${st.filter === "update" ? "모두 최신 상태" : "설치된 깃털x 프로그램 없음"}</div>`;
+  }
+  // 런처 자신의 업데이트
+  const sl = st.self && latest(st.self);
+  const selfNew = sl && st.appVer && cmp(sl.version, st.appVer) > 0;
+  $("#selfBanner").hidden = !selfNew;
+  if (selfNew) $("#selfText").textContent = `깃털 런처 새 버전 v${sl.version} — 지금 v${st.appVer}`;
+  $("#ver").textContent = st.appVer ? `깃털 런처 v${st.appVer}` : "";
+  $("#catDate").textContent = st.cat?.updated ? `목록 갱신 ${st.cat.updated}` : "";
+  if (st.busy) paintProgress(st.busy);
+}
+function paintProgress(id) {
+  const r = document.querySelector(`.row[data-id="${CSS.escape(id)}"]`);
+  if (!r) return;
+  r.classList.add("busy");
+  const p = st.prog[id] || { phase: "download", received: 0, total: 0 };
+  const fill = r.querySelector(".fill"), txt = r.querySelector(".ptxt");
+  if (p.phase === "download" && p.total) {
+    fill.classList.remove("ind");
+    fill.style.width = Math.min(100, p.received / p.total * 100).toFixed(1) + "%";
+    txt.textContent = `내려받는 중 ${mb(p.received)} / ${mb(p.total)}`;
+  } else {
+    fill.classList.add("ind");
+    fill.style.width = "";
+    txt.textContent = { download: "내려받는 중…", install: "설치 중… 설치 창이 뜨면 끝날 때까지 기다리기", uninstall: "제거 중…", done: "마무리 중…" }[p.phase] || "작업 중…";
+  }
+}
+
+// ───────── 작업 ─────────
+async function job(id, fn) {
+  if (st.busy) return;
+  st.busy = id; st.prog[id] = { phase: "download", received: 0, total: 0 };
+  render();
+  try { await fn(); }
+  catch (e) { toast(String(e), true); }
+  finally {
+    st.busy = null; delete st.prog[id];
+    try { await scan(); } catch (_) {}
+    render();
+  }
+}
+const byId = id => st.progs.find(p => p.id === id);
+
+async function doInstall(p, v) {
+  await invoke("install", { id: p.id, ver: req(v) });
+  toast(`${p.name} v${v.version} 설치 완료`);
+}
+async function doUninstall(p) {
+  const i = st.ins[p.id];
+  if (!i?.uninstall && !i?.quiet_uninstall) throw "제거 명령을 찾지 못함 — 윈도 설정 > 앱에서 직접 제거";
+  await invoke("uninstall", { id: p.id, uninstall: i.uninstall || "", quiet: i.quiet_uninstall || null, kind: latest(p)?.type || null });
+}
+
+function install(p, v) {
+  job(p.id, async () => {
+    const i = st.ins[p.id];
+    // 낮은 버전으로 되돌릴 때는 지금 버전을 먼저 지움
+    if (i?.installed && i.version && cmp(v.version, i.version) < 0) {
+      st.prog[p.id] = { phase: "uninstall" }; paintProgress(p.id);
+      await doUninstall(p);
+    }
+    await doInstall(p, v);
+  });
+}
+async function updateAll() {
+  const list = st.progs.filter(p => status(p) === "update");
+  for (const p of list) {
+    await job(p.id, () => doInstall(p, latest(p)));
+  }
+}
+
+// ───────── 차림표·대화상자 ─────────
+function closeMenu() { document.querySelectorAll(".menu,.scrim").forEach(m => m.remove()); }
+function openMenu(p, anchor) {
+  closeMenu();
+  const i = st.ins[p.id] || {};
+  const m = document.createElement("div");
+  m.className = "menu";
+  m.innerHTML = `<button data-m="vers"><i class="tf">⏪</i>이전 버전 설치</button>
+    <button data-m="reinstall" ${i.installed ? "" : "disabled"}><i class="tf">🔁</i>최신 버전 다시 설치</button>
+    <button data-m="remove" ${i.installed ? "" : "disabled"}><i class="tf">🗑️</i>제거</button>`;
+  document.body.appendChild(m);
+  const r = anchor.getBoundingClientRect();
+  m.style.top = Math.min(r.bottom + 6, innerHeight - m.offsetHeight - 10) + "px";
+  m.style.left = Math.max(10, r.right - m.offsetWidth) + "px";
+  m.addEventListener("click", e => {
+    const b = e.target.closest("button[data-m]"); if (!b || b.disabled) return;
+    closeMenu();
+    if (b.dataset.m === "vers") versions(p);
+    if (b.dataset.m === "reinstall") install(p, latest(p));
+    if (b.dataset.m === "remove") confirmRemove(p);
+  });
+}
+function dialog(html) {
+  closeMenu();
+  const s = document.createElement("div");
+  s.className = "scrim";
+  s.innerHTML = `<div class="dlg" role="dialog" aria-modal="true">${html}</div>`;
+  s.addEventListener("click", e => { if (e.target === s || e.target.closest("[data-close]")) s.remove(); });
+  document.body.appendChild(s);
+  return s;
+}
+function versions(p) {
+  const i = st.ins[p.id] || {};
+  const rows = (p.versions || []).map((v, k) => {
+    const cur = i.version && cmp(i.version, v.version) === 0;
+    return `<div class="vrow"><b>v${esc(v.version)}</b>${k === 0 ? '<span class="tag new">최신</span>' : ""}${cur ? '<span class="tag cur">설치됨</span>' : ""}<span>${esc(v.date || "")} · ${mb(v.size)}</span><span class="sp"></span>
+      <button class="btn ghost" data-v="${k}" ${cur ? "disabled" : ""}>이 버전 설치</button></div>`;
+  }).join("");
+  const s = dialog(`<h2>${esc(p.name)} 버전 고르기</h2>
+    <p>${i.installed ? `지금 설치된 버전${i.version ? " v" + esc(i.version) : ""}보다 낮은 버전을 고르면 먼저 제거한 뒤 설치함.` : "원하는 버전을 골라 설치."}</p>
+    <div class="vlist">${rows}</div><div class="dact"><button class="btn ghost" data-close>닫기</button></div>`);
+  s.addEventListener("click", e => {
+    const b = e.target.closest("button[data-v]"); if (!b || b.disabled) return;
+    s.remove(); install(p, p.versions[+b.dataset.v]);
+  });
+}
+function confirmRemove(p) {
+  const s = dialog(`<h2>${esc(p.name)} 제거</h2><p>설치된 프로그램을 지움. 언제든 깃털 런처에서 다시 설치할 수 있음.</p>
+    <div class="dact"><button class="btn ghost" data-close>취소</button><button class="btn upd" data-ok>제거</button></div>`);
+  s.querySelector("[data-ok]").addEventListener("click", () => { s.remove(); job(p.id, () => doUninstall(p).then(() => toast(`${p.name} 제거 완료`))); });
+}
+
+// ───────── 이벤트 ─────────
+$("#list").addEventListener("click", e => {
+  const b = e.target.closest("button[data-a]"); if (!b || b.disabled) return;
+  const p = byId(b.closest(".row").dataset.id); if (!p) return;
+  if (b.dataset.a === "install") install(p, latest(p));
+  if (b.dataset.a === "more") openMenu(p, b);
+});
+document.querySelectorAll(".chip").forEach(c => c.addEventListener("click", () => {
+  st.filter = c.dataset.f;
+  document.querySelectorAll(".chip").forEach(x => x.setAttribute("aria-pressed", x === c));
+  render();
+}));
+$("#refresh").addEventListener("click", () => { if (!st.busy) load(); });
+$("#updAll").addEventListener("click", () => { if (!st.busy) updateAll(); });
+$("#selfBtn").addEventListener("click", async () => {
+  const v = latest(st.self); if (!v || st.busy) return;
+  $("#selfBtn").disabled = true; $("#selfBtn").textContent = "받는 중…";
+  try { await invoke("self_update", { ver: req(v) }); }
+  catch (e) { toast(String(e), true); $("#selfBtn").disabled = false; $("#selfBtn").textContent = "런처 업데이트"; }
+});
+document.addEventListener("click", e => { if (!e.target.closest(".menu,.more")) document.querySelectorAll(".menu").forEach(m => m.remove()); });
+document.addEventListener("keydown", e => {
+  if (e.key === "F5") { e.preventDefault(); if (!st.busy) load(); }
+  if (e.key === "Escape") closeMenu();
+});
+if (T) T.event.listen("fl-progress", ev => { const p = ev.payload; st.prog[p.id] = p; if (st.busy === p.id) paintProgress(p.id); });
+// 창을 다시 볼 때 30분이 지났으면 목록 다시 확인
+document.addEventListener("visibilitychange", () => { if (!document.hidden && !st.busy && st.checkedAt && Date.now() - st.checkedAt > 1800000) load(); });
+
+load();
+}

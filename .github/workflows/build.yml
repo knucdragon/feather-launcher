@@ -1,0 +1,73 @@
+name: 윈도 빌드
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: 의존성 설치
+        shell: bash
+        run: npm ci
+
+      - name: 깃털 런처 빌드 (NSIS)
+        shell: bash
+        run: |
+          set -o pipefail
+          npx tauri build --bundles nsis 2>&1 | tee build.log
+
+      - name: 실패하면 빌드 기록을 ci-logs 브랜치에 남김
+        if: failure()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/log" "$RUNNER_TEMP/logrepo"
+          if [ -f build.log ]; then tail -c 200000 build.log > "$RUNNER_TEMP/log/build.log"; else echo "build.log 없음" > "$RUNNER_TEMP/log/build.log"; fi
+          cd "$RUNNER_TEMP/logrepo"
+          git init -q -b ci-logs
+          git config user.name "ci"; git config user.email "ci@users.noreply.github.com"
+          cp "$RUNNER_TEMP/log/build.log" .
+          echo "$GITHUB_SHA" > commit.txt
+          git add -A && git commit -q -m "빌드 실패 기록 $GITHUB_SHA"
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" ci-logs
+
+      - name: 설치 파일을 release 브랜치에 올림
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VER=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          SRC=$(ls src-tauri/target/release/bundle/nsis/*.exe | head -1)
+          NAME="FeatherLauncherSetup-$VER.exe"
+          REL="$RUNNER_TEMP/relrepo"
+          URL="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if ! git clone -q --depth 1 --branch release "$URL" "$REL"; then
+            mkdir -p "$REL" && cd "$REL" && git init -q -b release && cd -
+          fi
+          cp "$SRC" "$REL/$NAME"
+          cd "$REL"
+          SHA=$(sha256sum "$NAME" | cut -d' ' -f1)
+          SIZE=$(stat -c %s "$NAME")
+          printf '{"version":"%s","file":"%s","sha256":"%s","size":%s,"commit":"%s"}\n' "$VER" "$NAME" "$SHA" "$SIZE" "$GITHUB_SHA" > latest.json
+          git config user.name "ci"; git config user.email "ci@users.noreply.github.com"
+          git add -A && git commit -q -m "깃털 런처 v$VER" || echo "바뀐 것 없음"
+          git push "$URL" HEAD:release
