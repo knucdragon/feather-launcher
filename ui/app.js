@@ -29,6 +29,10 @@ const isNew = p => { const vs = p.versions || []; const d = vs.length && day(vs[
 const hm = t => new Date(t).toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit" });
 const notesOf = v => !v ? [] : Array.isArray(v.notes) ? v.notes.filter(Boolean) : v.notes ? [String(v.notes)] : [];
 const SILENT = { silent: true };
+// 프로그램 아이콘: 목록(catalog.json)의 img 를 목록 주소 기준으로 읽음 — 없거나 못 받으면 이모지
+const iconSrc = p => { try { return p.img ? new URL(p.img, CATALOG_URL).href : ""; } catch (_) { return ""; } };
+const emoji = p => `<i class="tf">${esc(p?.icon || "🪶")}</i>`;
+const iconHtml = p => iconSrc(p) ? `<div class="ic img"><img src="${esc(iconSrc(p))}" alt="" draggable="false"></div>` : `<div class="ic">${emoji(p)}</div>`;
 const req = v => ({ version: v.version, type: v.type, args: v.args || [], sha256: v.sha256, drive: v.drive, size: v.size || null });
 
 function toast(msg, err) {
@@ -84,7 +88,7 @@ function row(p) {
   const more = s === "soon" ? "" : `<button class="more" data-a="more" aria-label="${esc(p.name)} 더 보기" ${locked ? "disabled" : ""}>⋯</button>`;
   const meta = L ? `${mb(L.size)} · ${esc(L.date || "")}` : "";
   return `<article class="row ${s === "soon" ? "soon" : ""} ${busy ? "busy" : ""}" data-id="${esc(p.id)}">
-    <div class="ic"><i class="tf">${esc(p.icon || "🪶")}</i></div>
+    ${iconHtml(p)}
     <div class="nm"><h3>${esc(p.name)}</h3>${tags.join("")}</div>
     <div class="act">${main}${more}</div>
     <div class="desc">${esc(p.desc || "")}${meta ? ` <span style="opacity:.8">· ${meta}</span>` : ""}</div>
@@ -377,6 +381,13 @@ async function onAction(a) {
   if (a === "update-all") updateAll();
   if (a === "self-update") selfUpdate();
 }
+// 아이콘 그림을 못 받으면 이모지로 바꿈
+document.addEventListener("error", e => {
+  const im = e.target, ic = im && im.tagName === "IMG" && im.closest(".ic");
+  if (!ic) return;
+  ic.classList.remove("img");
+  ic.innerHTML = emoji(byId(ic.closest(".row")?.dataset.id));
+}, true);
 document.addEventListener("click", e => { if (!e.target.closest(".menu,.more")) document.querySelectorAll(".menu").forEach(m => m.remove()); });
 document.addEventListener("keydown", e => {
   if (e.key === "F5") { e.preventDefault(); if (!st.busy) load(); }

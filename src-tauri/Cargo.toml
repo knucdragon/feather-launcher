@@ -1,6 +1,6 @@
 [package]
 name = "feather-launcher"
-version = "0.3.0"
+version = "0.3.1"
 description = "깃털 런처 — 깃털x PC 프로그램 설치·업데이트"
 authors = ["knucdragon"]
 edition = "2021"
