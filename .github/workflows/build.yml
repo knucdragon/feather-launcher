@@ -50,7 +50,7 @@ jobs:
           git add -A && git commit -q -m "빌드 실패 기록 $GITHUB_SHA"
           git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" ci-logs
 
-      - name: 미리 보기 설치 파일을 preview 브랜치에 올림 (preview/… 브랜치에서 올렸을 때, 팀원 목록에는 안 올라감)
+      - name: 미리 보기 설치 파일을 previews 브랜치에 올림 (preview/… 브랜치에서 올렸을 때, 팀원 목록에는 안 올라감)
         if: startsWith(github.ref, 'refs/heads/preview/')
         shell: bash
         env:
@@ -61,8 +61,8 @@ jobs:
           NAME="FeatherLauncherSetup-$VER-preview.exe"
           REL="$RUNNER_TEMP/prevrepo"
           URL="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          if ! git clone -q --depth 1 --branch preview "$URL" "$REL"; then
-            mkdir -p "$REL" && cd "$REL" && git init -q -b preview && cd -
+          if ! git clone -q --depth 1 --branch previews "$URL" "$REL"; then
+            mkdir -p "$REL" && cd "$REL" && git init -q -b previews && cd -
           fi
           cp "$SRC" "$REL/$NAME"
           cd "$REL"
@@ -71,7 +71,7 @@ jobs:
           printf '{"version":"%s","file":"%s","sha256":"%s","size":%s,"commit":"%s","branch":"%s"}\n' "$VER" "$NAME" "$SHA" "$SIZE" "$GITHUB_SHA" "$GITHUB_REF_NAME" > latest.json
           git config user.name "ci"; git config user.email "ci@users.noreply.github.com"
           git add -A && git commit -q -m "깃털 런처 미리 보기 v$VER ($GITHUB_REF_NAME)" || echo "바뀐 것 없음"
-          git push "$URL" HEAD:preview
+          git push "$URL" HEAD:previews
 
       - name: 설치 파일을 release 브랜치에 올림
         if: github.ref == 'refs/heads/main'
