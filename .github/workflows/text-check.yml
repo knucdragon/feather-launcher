@@ -2,7 +2,7 @@ name: 글자 선명도 비교 도구 빌드
 
 on:
   push:
-    branches: [main]
+    branches: [main, "preview/**"]
     paths:
       - "tools/text-check/**"
       - ".github/workflows/text-check.yml"
