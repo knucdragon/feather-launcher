@@ -55,7 +55,8 @@ async function ready() {
   if (shown) return;
   shown = true;
   try { await Promise.race([document.fonts.ready, new Promise(r => setTimeout(r, 200))]); } catch (_) {}
-  invoke("ui_ready").catch(() => {});
+  // 화면이 없을 때 알림에서 고른 동작(모두 업데이트 등)이 있으면 이어서 함
+  invoke("ui_ready").then(a => { if (a) onAction(a); }).catch(() => {});
 }
 // net=false: 런처가 뒤에서 방금 받아 저장한 목록만 다시 읽음(네트워크 없이)
 async function load(net = true) {

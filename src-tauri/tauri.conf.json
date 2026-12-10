@@ -12,6 +12,7 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "title": "깃털 런처",
         "width": 1040,
         "height": 720,

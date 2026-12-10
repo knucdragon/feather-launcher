@@ -7,6 +7,7 @@
 //! - 런처 자체 업데이트: 받아서 무인 설치 → 끝나면 자동으로 다시 켜짐(화면을 안 볼 때는 알아서)
 //! - 설치된 프로그램 실행, 실행 중이면 닫은 뒤 업데이트, 받기 취소·드라이브 대체 주소, 작업 기록
 //! - 받은 목록·아이콘을 저장해 두고 창을 열면 바로 그림(새 목록은 뒤에서 확인), 화면을 다 그린 뒤 창을 보여 줌
+//! - 알림 영역에 있는 동안은 화면(웹뷰)을 띄우지 않음: 조용히 켜지면 만들지 않고, 창을 숨긴 지 5분 지나면 닫아 메모리 반납
 
 use base64::Engine as _;
 use futures_util::StreamExt;
@@ -17,7 +18,7 @@ use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::fs::OpenOptions;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -292,8 +293,9 @@ struct UninstEntry {
     icon: Option<String>,
 }
 
+/// 프로그램 목록(설치 정보) — `want`(표시 이름)에 맞는 항목만 나머지 값을 읽음
 #[cfg(windows)]
-fn uninstall_entries() -> Vec<UninstEntry> {
+fn uninstall_entries(want: &dyn Fn(&str) -> bool) -> Vec<UninstEntry> {
     use winreg::enums::*;
     use winreg::RegKey;
     let mut out = Vec::new();
@@ -311,6 +313,9 @@ fn uninstall_entries() -> Vec<UninstEntry> {
                 Ok(v) => v,
                 Err(_) => continue,
             };
+            if !want(&name) {
+                continue;
+            }
             out.push(UninstEntry {
                 name,
                 version: k.get_value::<String, _>("DisplayVersion").ok(),
@@ -325,7 +330,7 @@ fn uninstall_entries() -> Vec<UninstEntry> {
 }
 
 #[cfg(not(windows))]
-fn uninstall_entries() -> Vec<UninstEntry> {
+fn uninstall_entries(_want: &dyn Fn(&str) -> bool) -> Vec<UninstEntry> {
     Vec::new()
 }
 
@@ -392,7 +397,17 @@ fn find_exe(d: &Detect, e: Option<&UninstEntry>) -> Option<PathBuf> {
 
 #[tauri::command]
 fn scan_installed(programs: Vec<ProgReq>) -> HashMap<String, Installed> {
-    let entries = uninstall_entries();
+    // 깃털x 이름으로 시작하는 항목만(같은 이름 또는 "깃털 PDF 0.4.2"처럼 뒤에 붙은 것) — 나머지 값은 읽지 않음
+    let wanted: Vec<String> = programs
+        .iter()
+        .filter_map(|p| p.detect.as_ref())
+        .flat_map(|d| d.names.iter().map(|n| norm(n)))
+        .filter(|n| !n.is_empty())
+        .collect();
+    let entries = uninstall_entries(&|name: &str| {
+        let n = norm(name);
+        wanted.iter().any(|w| n.starts_with(w.as_str()))
+    });
     let mut out = HashMap::new();
     for p in programs {
         let mut st = Installed::default();
@@ -1397,24 +1412,94 @@ fn spawn_checker(app: AppHandle) {
 
 // ───────────────────────── 알림·창·트레이 ─────────────────────────
 
-/// 켤 때 창을 보여 줄 차례(알림 영역으로 조용히 켠 경우는 false) — 화면을 다 그린 뒤 보여 줌
+/// 창을 새로 만들었고 화면이 다 그리면 보여 줄 차례 — 빈 창이 먼저 뜨지 않게
 static SHOW_PENDING: AtomicBool = AtomicBool::new(false);
+/// 창(웹뷰)을 만드는 중 — 두 번 만들지 않게
+static CREATING: AtomicBool = AtomicBool::new(false);
+/// 화면(웹 페이지)이 다 떠서 이벤트를 받을 수 있음
+static PAGE_READY: AtomicBool = AtomicBool::new(false);
+/// 창을 알림 영역으로 숨긴 시각(초) — 0이면 보이는 중이거나 창 없음
+static HIDDEN_AT: AtomicU64 = AtomicU64::new(0);
+/// 화면이 아직 없을 때 고른 알림 동작(모두 업데이트 등) — 화면이 다 뜨면 이어서 함
+static PENDING_ACTION: Mutex<Option<String>> = Mutex::new(None);
+/// 창을 숨긴 뒤 이만큼(초) 지나면 화면(웹뷰)을 닫아 메모리 반납 — 다시 열면 저장해 둔 목록으로 바로 그림
+const FREE_AFTER: u64 = 300;
 
-/// 화면이 첫 목록을 다 그렸음 → 이제 창을 보여 줌(빈 창이 먼저 뜨지 않게)
+/// 화면이 첫 목록을 다 그렸음 → 창을 보여 줌. 그사이 고른 알림 동작이 있으면 돌려줌
 #[tauri::command]
-fn ui_ready(app: AppHandle) {
+fn ui_ready(app: AppHandle) -> Option<String> {
+    PAGE_READY.store(true, AtomicOrdering::SeqCst);
     if SHOW_PENDING.load(AtomicOrdering::SeqCst) {
         show_main(&app);
     }
+    PENDING_ACTION.lock().unwrap().take()
 }
 
 fn show_main(app: &AppHandle) {
-    SHOW_PENDING.store(false, AtomicOrdering::SeqCst);
+    HIDDEN_AT.store(0, AtomicOrdering::SeqCst);
     if let Some(w) = app.get_webview_window("main") {
+        SHOW_PENDING.store(false, AtomicOrdering::SeqCst);
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
+    } else {
+        open_main(app);
     }
+}
+
+/// 창(웹뷰)을 새로 만듦 — 숨긴 채 만들고, 화면이 다 그리면(ui_ready) 보여 줌(늦어도 2.5초 뒤)
+fn open_main(app: &AppHandle) {
+    SHOW_PENDING.store(true, AtomicOrdering::SeqCst);
+    if CREATING.swap(true, AtomicOrdering::SeqCst) {
+        return;
+    }
+    PAGE_READY.store(false, AtomicOrdering::SeqCst);
+    let h = app.clone();
+    // 윈도에서는 이벤트 처리 중(주 스레드)에 창을 만들면 멈출 수 있어 다른 스레드에서 만듦
+    tauri::async_runtime::spawn(async move {
+        let made = if h.get_webview_window("main").is_some() {
+            Ok(())
+        } else {
+            match h.config().app.windows.iter().find(|w| w.label == "main").cloned() {
+                Some(cfg) => tauri::WebviewWindowBuilder::from_config(&h, &cfg)
+                    .and_then(|b| b.build())
+                    .map(|w| {
+                        let _ = w.set_title("깃털 런처");
+                    })
+                    .map_err(|e| e.to_string()),
+                None => Err("창 설정을 찾지 못함".to_string()),
+            }
+        };
+        CREATING.store(false, AtomicOrdering::SeqCst);
+        if let Err(e) = made {
+            log(&h, &format!("창을 만들지 못함: {e}"));
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        if SHOW_PENDING.load(AtomicOrdering::SeqCst) {
+            show_main(&h);
+        }
+    });
+}
+
+/// 창을 숨긴 지 FREE_AFTER 지나면 화면(웹뷰)을 닫음 — 설치·제거 중에는 그대로 둠
+fn spawn_idle_free(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let at = HIDDEN_AT.load(AtomicOrdering::SeqCst);
+            if at == 0 || now_secs().saturating_sub(at) < FREE_AFTER || BUSY.load(AtomicOrdering::SeqCst) {
+                continue;
+            }
+            HIDDEN_AT.store(0, AtomicOrdering::SeqCst);
+            if let Some(w) = app.get_webview_window("main") {
+                if !w.is_visible().unwrap_or(true) {
+                    PAGE_READY.store(false, AtomicOrdering::SeqCst);
+                    let _ = w.destroy();
+                }
+            }
+        }
+    });
 }
 
 /// 알림·트레이 메뉴에서 고른 동작
@@ -1422,8 +1507,14 @@ fn handle_action(app: &AppHandle, action: &str) {
     match action {
         "later" => {}
         "update-all" | "self-update" => {
-            show_main(app);
-            let _ = app.emit("fl-action", action.to_string());
+            if PAGE_READY.load(AtomicOrdering::SeqCst) && app.get_webview_window("main").is_some() {
+                show_main(app);
+                let _ = app.emit("fl-action", action.to_string());
+            } else {
+                // 화면이 아직 없음 → 만들고, 다 뜨면(ui_ready) 화면이 이어서 함
+                *PENDING_ACTION.lock().unwrap() = Some(action.to_string());
+                show_main(app);
+            }
         }
         _ => show_main(app),
     }
@@ -1627,20 +1718,11 @@ pub fn run() {
             build_tray(&handle)?;
 
             let background = std::env::args().any(|a| a == "--background");
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.set_title("깃털 런처");
-            }
+            // 알림 영역으로 조용히 켜면 화면(웹뷰)을 만들지 않음 — 창을 열 때 만듦
             if !background {
-                // 화면이 첫 목록을 그리면(ui_ready) 창을 보여 줌 — 화면 쪽이 늦어도 2.5초 뒤에는 보여 줌
-                SHOW_PENDING.store(true, AtomicOrdering::SeqCst);
-                let h = handle.clone();
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(2500)).await;
-                    if SHOW_PENDING.load(AtomicOrdering::SeqCst) {
-                        show_main(&h);
-                    }
-                });
+                open_main(&handle);
             }
+            spawn_idle_free(handle.clone());
             clean_work_dir();
             log(&handle, &format!("시작{}", if background { " (알림 영역)" } else { "" }));
             // 알림 영역에서 조용히 업데이트된 뒤 다시 켜졌으면 알려 줌
@@ -1669,10 +1751,17 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             // 창을 닫으면 끄지 않고 알림 영역으로 숨김
+            if let tauri::WindowEvent::Destroyed = event {
+                if window.label() == "main" {
+                    PAGE_READY.store(false, AtomicOrdering::SeqCst);
+                    HIDDEN_AT.store(0, AtomicOrdering::SeqCst);
+                }
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "main" {
                     api.prevent_close();
                     let _ = window.hide();
+                    HIDDEN_AT.store(now_secs().max(1), AtomicOrdering::SeqCst);
                     let app = window.app_handle();
                     let st = app.state::<Shared>();
                     let first = {
@@ -1715,8 +1804,14 @@ pub fn run() {
             cancel_download,
             open_log_dir
         ])
-        .run(tauri::generate_context!())
-        .expect("깃털 런처를 시작하지 못함");
+        .build(tauri::generate_context!())
+        .expect("깃털 런처를 시작하지 못함")
+        .run(|_app, event| {
+            // 화면(웹뷰)을 닫아도 끝내지 않고 알림 영역에 남음 — '깃털 런처 종료'·업데이트(exit)만 끝냄
+            if let tauri::RunEvent::ExitRequested { code: None, api, .. } = event {
+                api.prevent_exit();
+            }
+        });
 }
 
 #[cfg(test)]
