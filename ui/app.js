@@ -29,8 +29,8 @@ const isNew = p => { const vs = p.versions || []; const d = vs.length && day(vs[
 const hm = t => new Date(t).toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit" });
 const notesOf = v => !v ? [] : Array.isArray(v.notes) ? v.notes.filter(Boolean) : v.notes ? [String(v.notes)] : [];
 const SILENT = { silent: true };
-// 프로그램 아이콘: 목록(catalog.json)의 img 를 목록 주소 기준으로 읽음 — 없거나 못 받으면 이모지
-const iconSrc = p => { try { return p.img ? new URL(p.img, CATALOG_URL).href : ""; } catch (_) { return ""; } };
+// 프로그램 아이콘: 런처가 저장해 둔 그림(imgData) → 없으면 목록(catalog.json)의 img 를 목록 주소 기준으로 읽음 → 못 받으면 이모지
+const iconSrc = p => { if (p.imgData) return p.imgData; try { return p.img ? new URL(p.img, CATALOG_URL).href : ""; } catch (_) { return ""; } };
 const emoji = p => `<i class="tf">${esc(p?.icon || "🪶")}</i>`;
 const iconHtml = p => iconSrc(p) ? `<div class="ic img"><img src="${esc(iconSrc(p))}" alt="" draggable="false"></div>` : `<div class="ic">${emoji(p)}</div>`;
 const req = v => ({ version: v.version, type: v.type, args: v.args || [], sha256: v.sha256, drive: v.drive, size: v.size || null });
@@ -44,18 +44,46 @@ function toast(msg, err) {
 }
 
 // ───────── 불러오기 ─────────
-async function load() {
-  $("#status").textContent = "목록 확인 중…";
+function applyCat(c) {
+  st.cat = c;
+  st.progs = (c.programs || []).filter(p => !p.self);
+  st.self = (c.programs || []).find(p => p.self) || null;
+}
+// 첫 화면을 다 그린 뒤 창을 보여 줌(빈 창이 먼저 뜨지 않게)
+let shown = false;
+async function ready() {
+  if (shown) return;
+  shown = true;
+  try { await Promise.race([document.fonts.ready, new Promise(r => setTimeout(r, 200))]); } catch (_) {}
+  invoke("ui_ready").catch(() => {});
+}
+// net=false: 런처가 뒤에서 방금 받아 저장한 목록만 다시 읽음(네트워크 없이)
+async function load(net = true) {
+  if (!st.appVer) { try { st.appVer = await invoke("app_version"); } catch (_) {} }
+  // 1) 저장해 둔 목록으로 바로 그림
+  if (!st.cat || !net) {
+    try {
+      const c = await invoke("cached_catalog");
+      if (c) {
+        applyCat(c);
+        await scan();
+        if (!net) { st.checkedAt = new Date(); $("#status").textContent = "목록 확인 " + hm(st.checkedAt); }
+        else $("#status").textContent = "새 목록 확인 중…";
+        render();
+      }
+    } catch (_) {}
+  }
+  ready();
+  if (!net) return;
+  // 2) 새 목록 확인
+  $("#status").textContent = st.cat ? "새 목록 확인 중…" : "목록 확인 중…";
   try {
-    st.appVer = st.appVer || await invoke("app_version");
-    st.cat = await invoke("fetch_catalog", { url: CATALOG_URL });
-    st.progs = (st.cat.programs || []).filter(p => !p.self);
-    st.self = (st.cat.programs || []).find(p => p.self) || null;
+    applyCat(await invoke("fetch_catalog", { url: CATALOG_URL }));
     await scan();
     st.checkedAt = new Date();
-    $("#status").textContent = "목록 확인 " + st.checkedAt.toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit" });
+    $("#status").textContent = "목록 확인 " + hm(st.checkedAt);
   } catch (e) {
-    $("#status").textContent = "목록을 받지 못함";
+    $("#status").textContent = st.cat ? "새 목록을 받지 못함 — 저장해 둔 목록 표시" : "목록을 받지 못함";
     if (!st.cat) $("#list").innerHTML = `<div class="empty"><i class="tf">⚠️</i>목록을 받지 못함 — 인터넷 연결 확인 뒤 ‘새로 고침’<br><small>${esc(e)}</small></div>`;
     toast(String(e), true);
   }
@@ -367,7 +395,7 @@ function openSettings() {
   s.querySelector("[data-log]").addEventListener("click", () => invoke("open_log_dir").catch(err => toast(String(err), true)));
   s.querySelector("[data-check]").addEventListener("click", async e => {
     e.target.disabled = true; e.target.textContent = "확인 중…";
-    try { await invoke("check_now"); await loadOpt(); await load(); toast("새 버전 확인 완료"); }
+    try { await invoke("check_now"); await loadOpt(); await load(false); toast("새 버전 확인 완료"); }
     catch (err) { toast(String(err), true); }
     s.remove();
   });
@@ -395,8 +423,8 @@ document.addEventListener("keydown", e => {
 });
 if (T) {
   T.event.listen("fl-progress", ev => { const p = ev.payload; st.prog[p.id] = p; if (st.busy === p.id) paintProgress(p.id); });
-  // 백그라운드 확인 결과가 오면 목록을 새로 그림
-  T.event.listen("fl-check", () => { if (!st.busy && !st.selfBusy) { load(); loadOpt(); } });
+  // 뒤에서 확인한 결과가 오면 방금 저장한 목록으로 다시 그림(네트워크로 또 받지 않음)
+  T.event.listen("fl-check", () => { if (!st.busy && !st.selfBusy) { load(false); loadOpt(); } });
   T.event.listen("fl-settings", () => loadOpt());
   T.event.listen("fl-action", ev => onAction(ev.payload));
 }

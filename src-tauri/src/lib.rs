@@ -6,7 +6,9 @@
 //! - 알림 영역(트레이) 상주·윈도 시작 시 자동 실행·1시간마다 새 버전 확인·윈도 알림
 //! - 런처 자체 업데이트: 받아서 무인 설치 → 끝나면 자동으로 다시 켜짐(화면을 안 볼 때는 알아서)
 //! - 설치된 프로그램 실행, 실행 중이면 닫은 뒤 업데이트, 받기 취소·드라이브 대체 주소, 작업 기록
+//! - 받은 목록·아이콘을 저장해 두고 창을 열면 바로 그림(새 목록은 뒤에서 확인), 화면을 다 그린 뒤 창을 보여 줌
 
+use base64::Engine as _;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -87,17 +89,49 @@ fn emit(app: &AppHandle, id: &str, phase: &str, received: u64, total: u64) {
 
 // ───────────────────────── 목록 파일 ─────────────────────────
 
+/// 인터넷 연결은 하나를 만들어 계속 씀(인증서 읽기·연결 맺기를 매번 하지 않게)
 fn http() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c.clone());
+    }
+    let c = reqwest::Client::builder()
         .user_agent(concat!("FeatherLauncher/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(20))
         .read_timeout(Duration::from_secs(90))
         .build()
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    Ok(CLIENT.get_or_init(|| c).clone())
+}
+
+/// 목록을 새로 받아 저장해 둠(아이콘은 뒤에서 받아 저장)
+async fn fetch_and_save(app: &AppHandle, url: &str) -> Result<serde_json::Value, String> {
+    let (body, v) = fetch_remote(url).await?;
+    if url == CATALOG_URL {
+        save_catalog(app, &body);
+        let a = app.clone();
+        let c = v.clone();
+        tauri::async_runtime::spawn(async move { refresh_icons(a, c).await });
+    }
+    Ok(v)
 }
 
 #[tauri::command]
-async fn fetch_catalog(url: String) -> Result<serde_json::Value, String> {
+async fn fetch_catalog(app: AppHandle, url: String) -> Result<serde_json::Value, String> {
+    let v = fetch_and_save(&app, &url).await?;
+    Ok(with_icons(&app, v))
+}
+
+/// 저장해 둔 목록(없으면 null) — 창을 열면 네트워크를 기다리지 않고 바로 그림
+#[tauri::command]
+async fn cached_catalog(app: AppHandle) -> Option<serde_json::Value> {
+    let body = std::fs::read_to_string(cache_dir(&app)?.join("catalog.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&body).ok()?;
+    v.get("programs")?.as_array()?;
+    Some(with_icons(&app, v))
+}
+
+async fn fetch_remote(url: &str) -> Result<(String, serde_json::Value), String> {
     if !url.starts_with("https://") {
         return Err("목록 주소가 올바르지 않음".into());
     }
@@ -116,7 +150,111 @@ async fn fetch_catalog(url: String) -> Result<serde_json::Value, String> {
         return Err(format!("목록을 받지 못함 (HTTP {})", res.status().as_u16()));
     }
     let body = res.text().await.map_err(|e| format!("목록을 받지 못함: {e}"))?;
-    serde_json::from_str::<serde_json::Value>(&body).map_err(|e| format!("목록 형식 오류: {e}"))
+    let v = serde_json::from_str::<serde_json::Value>(&body).map_err(|e| format!("목록 형식 오류: {e}"))?;
+    Ok((body, v))
+}
+
+// ───────────────────────── 목록·아이콘 저장 ─────────────────────────
+
+fn cache_dir(app: &AppHandle) -> Option<PathBuf> {
+    let d = app.path().app_local_data_dir().ok()?.join("cache");
+    std::fs::create_dir_all(&d).ok()?;
+    Some(d)
+}
+
+fn save_catalog(app: &AppHandle, body: &str) {
+    let Some(d) = cache_dir(app) else { return };
+    let tmp = d.join("catalog.json.tmp");
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, d.join("catalog.json"));
+    }
+}
+
+/// 목록의 img(목록 주소 기준 상대 경로) → 전체 주소
+fn icon_url(img: &str) -> Option<String> {
+    let u = reqwest::Url::parse(CATALOG_URL).ok()?.join(img).ok()?;
+    (u.scheme() == "https").then(|| u.to_string())
+}
+
+/// 아이콘 저장 파일: 주소의 검증값 앞 16자리 + 확장자
+fn icon_file(dir: &Path, url: &str) -> PathBuf {
+    let h = hex::encode(Sha256::digest(url.as_bytes()));
+    let ext = url
+        .rsplit('.')
+        .next()
+        .map(|e| e.to_ascii_lowercase())
+        .filter(|e| matches!(e.as_str(), "webp" | "png" | "svg" | "jpg" | "jpeg" | "gif"))
+        .unwrap_or_else(|| "img".into());
+    dir.join(format!("{}.{ext}", &h[..16]))
+}
+
+fn mime_of(p: &Path) -> &'static str {
+    match p.extension().and_then(|e| e.to_str()) {
+        Some("png") => "image/png",
+        Some("svg") => "image/svg+xml",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        _ => "image/webp",
+    }
+}
+
+const ICON_MAX: usize = 512 * 1024;
+
+/// 저장해 둔 아이콘을 목록에 그림 자료(imgData)로 넣음 — 아이콘도 네트워크를 기다리지 않고 바로 보임
+fn with_icons(app: &AppHandle, mut cat: serde_json::Value) -> serde_json::Value {
+    let Some(dir) = cache_dir(app).map(|d| d.join("icons")) else { return cat };
+    if let Some(list) = cat.get_mut("programs").and_then(|v| v.as_array_mut()) {
+        for p in list.iter_mut() {
+            let Some(url) = p.get("img").and_then(|v| v.as_str()).and_then(icon_url) else { continue };
+            let f = icon_file(&dir, &url);
+            let Ok(b) = std::fs::read(&f) else { continue };
+            if b.is_empty() || b.len() > ICON_MAX {
+                continue;
+            }
+            let data = format!("data:{};base64,{}", mime_of(&f), base64::engine::general_purpose::STANDARD.encode(&b));
+            if let Some(o) = p.as_object_mut() {
+                o.insert("imgData".into(), serde_json::Value::String(data));
+            }
+        }
+    }
+    cat
+}
+
+/// 목록을 새로 받을 때마다 뒤에서 아이콘을 받아 저장(바뀐 아이콘도 반영)
+async fn refresh_icons(app: AppHandle, cat: serde_json::Value) {
+    let Some(dir) = cache_dir(&app).map(|d| d.join("icons")) else { return };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let Ok(client) = http() else { return };
+    let urls: Vec<String> = cat
+        .get("programs")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|p| p.get("img").and_then(|v| v.as_str()).and_then(icon_url)).collect())
+        .unwrap_or_default();
+    let jobs = urls.into_iter().map(|url| {
+        let client = client.clone();
+        let dir = dir.clone();
+        async move {
+            let Ok(res) = client.get(&url).timeout(Duration::from_secs(20)).send().await else { return };
+            if !res.status().is_success() || is_html(&res) {
+                return;
+            }
+            let Ok(b) = res.bytes().await else { return };
+            if b.is_empty() || b.len() > ICON_MAX {
+                return;
+            }
+            let f = icon_file(&dir, &url);
+            if std::fs::read(&f).map(|old| old == b.as_ref()).unwrap_or(false) {
+                return;
+            }
+            let tmp = f.with_extension("tmp");
+            if std::fs::write(&tmp, &b).is_ok() {
+                let _ = std::fs::rename(&tmp, &f);
+            }
+        }
+    });
+    futures_util::future::join_all(jobs).await;
 }
 
 #[tauri::command]
@@ -608,16 +746,32 @@ fn image_name(detect: &Option<Detect>) -> Option<String> {
     detect.as_ref().and_then(exe_file_name)
 }
 
+/// 켜져 있는지: 윈도 프로세스 목록을 직접 봄(tasklist 를 띄우면 한 번에 수백 ms 이상 걸림)
 #[cfg(windows)]
 fn running(image: &str) -> bool {
-    let filter = format!("IMAGENAME eq {image}");
-    let mut c = Command::new("tasklist");
-    no_window(&mut c).args(["/FI", filter.as_str(), "/FO", "CSV", "/NH"]);
-    match c.output() {
-        Ok(o) => String::from_utf8_lossy(&o.stdout)
-            .to_lowercase()
-            .contains(&format!("\"{}\"", image.to_lowercase())),
-        Err(_) => false,
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    let want = image.to_lowercase();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return false;
+        }
+        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut found = false;
+        let mut ok = Process32FirstW(snap, &mut e) != 0;
+        while ok {
+            let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+            if String::from_utf16_lossy(&e.szExeFile[..n]).to_lowercase() == want {
+                found = true;
+                break;
+            }
+            ok = Process32NextW(snap, &mut e) != 0;
+        }
+        CloseHandle(snap);
+        found
     }
 }
 #[cfg(not(windows))]
@@ -992,7 +1146,7 @@ fn apply_autostart(app: &AppHandle, on: bool) -> Result<(), String> {
 // ───────────────────────── 새 버전 확인 ─────────────────────────
 
 async fn check_catalog(app: &AppHandle) -> Result<Summary, String> {
-    let cat = fetch_catalog(CATALOG_URL.to_string()).await?;
+    let cat = fetch_and_save(app, CATALOG_URL).await?;
     let progs = cat.get("programs").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     let cur = app.package_info().version.to_string();
     let mut reqs = Vec::new();
@@ -1243,7 +1397,19 @@ fn spawn_checker(app: AppHandle) {
 
 // ───────────────────────── 알림·창·트레이 ─────────────────────────
 
+/// 켤 때 창을 보여 줄 차례(알림 영역으로 조용히 켠 경우는 false) — 화면을 다 그린 뒤 보여 줌
+static SHOW_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// 화면이 첫 목록을 다 그렸음 → 이제 창을 보여 줌(빈 창이 먼저 뜨지 않게)
+#[tauri::command]
+fn ui_ready(app: AppHandle) {
+    if SHOW_PENDING.load(AtomicOrdering::SeqCst) {
+        show_main(&app);
+    }
+}
+
 fn show_main(app: &AppHandle) {
+    SHOW_PENDING.store(false, AtomicOrdering::SeqCst);
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
         let _ = w.show();
@@ -1463,10 +1629,17 @@ pub fn run() {
             let background = std::env::args().any(|a| a == "--background");
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.set_title("깃털 런처");
-                if !background {
-                    let _ = w.show();
-                    let _ = w.set_focus();
-                }
+            }
+            if !background {
+                // 화면이 첫 목록을 그리면(ui_ready) 창을 보여 줌 — 화면 쪽이 늦어도 2.5초 뒤에는 보여 줌
+                SHOW_PENDING.store(true, AtomicOrdering::SeqCst);
+                let h = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(2500)).await;
+                    if SHOW_PENDING.load(AtomicOrdering::SeqCst) {
+                        show_main(&h);
+                    }
+                });
             }
             clean_work_dir();
             log(&handle, &format!("시작{}", if background { " (알림 영역)" } else { "" }));
@@ -1525,6 +1698,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             fetch_catalog,
+            cached_catalog,
+            ui_ready,
             app_version,
             scan_installed,
             install,
@@ -1630,6 +1805,18 @@ mod tests {
     fn quota_page() {
         assert!(looks_quota("<title>Google Drive - Quota exceeded</title>"));
         assert!(!looks_quota("<html>virus scan warning</html>"));
+    }
+    #[test]
+    fn icon_paths() {
+        assert_eq!(icon_url("icons/zip.webp").as_deref(), Some("https://knucdragon.github.io/featherx/icons/zip.webp"));
+        assert_eq!(icon_url("http://example.com/a.png"), None);
+        let dir = Path::new("/tmp/fl-icons");
+        let f = icon_file(dir, "https://knucdragon.github.io/featherx/icons/zip.webp");
+        assert_eq!(f.extension().and_then(|e| e.to_str()), Some("webp"));
+        assert_eq!(f.file_stem().map(|s| s.len()), Some(16));
+        assert_eq!(mime_of(&f), "image/webp");
+        assert_eq!(icon_file(dir, "https://x.io/a.PNG").extension().and_then(|e| e.to_str()), Some("png"));
+        assert_eq!(icon_file(dir, "https://x.io/icon").extension().and_then(|e| e.to_str()), Some("img"));
     }
     #[test]
     fn uuid_attr() {

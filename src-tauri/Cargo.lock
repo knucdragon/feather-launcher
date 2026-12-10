@@ -1006,8 +1006,9 @@ dependencies = [
 
 [[package]]
 name = "feather-launcher"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
+ "base64 0.22.1",
  "futures-util",
  "hex",
  "reqwest 0.12.28",
@@ -1020,6 +1021,7 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tauri-winrt-notification",
  "tokio",
+ "windows-sys 0.61.2",
  "winreg 0.55.0",
 ]
 

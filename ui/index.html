@@ -5,7 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>깃털 런처</title>
 <style>
-@font-face{font-family:Pretendard;src:url(fonts/pretendard-sub.woff2) format("woff2-variations"),url(fonts/pretendard-sub.woff2) format("woff2");font-weight:100 900;font-display:swap}
+/* 본문: 나눔고딕 — 작은 글씨를 화면 칸에 맞춰 주는 힌팅이 들어 있어 100% 화면에서도 또렷함 (깃털 캘린더와 같은 글꼴) */
+@font-face{font-family:NanumGothic;src:url(fonts/nanumgothic-sub.woff2) format("woff2");font-weight:100 500;font-display:swap}
+@font-face{font-family:NanumGothic;src:url(fonts/nanumgothic-bold-sub.woff2) format("woff2");font-weight:600 900;font-display:swap}
 @font-face{font-family:Paperlogy;src:url(fonts/paperlogy-8ExtraBold.woff2) format("woff2");font-weight:800;font-display:swap}
 @font-face{font-family:Paperlogy;src:url(fonts/paperlogy-6SemiBold.woff2) format("woff2");font-weight:600;font-display:swap}
 @font-face{font-family:Tossface;src:url(fonts/tossface-sub.woff2) format("woff2");font-display:block}
@@ -13,9 +15,9 @@
 *{box-sizing:border-box;min-width:0}
 [hidden]{display:none!important}
 html,body{height:100%}
-body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 Pretendard,"Malgun Gothic",sans-serif;word-break:keep-all;-webkit-user-select:none;user-select:none;overflow:hidden}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 NanumGothic,"Malgun Gothic",sans-serif;word-break:keep-all;-webkit-user-select:none;user-select:none;overflow:hidden}
 .tf{font-family:Tossface,"Segoe UI Emoji",sans-serif;font-style:normal;font-weight:400;line-height:1}
-h1,h2,h3{font-family:Paperlogy,Pretendard,sans-serif;letter-spacing:-.02em;margin:0;line-height:1.15}
+h1,h2,h3{font-family:Paperlogy,NanumGothic,sans-serif;letter-spacing:-.02em;margin:0;line-height:1.15}
 button{font:inherit;cursor:pointer}
 button:focus-visible{outline:3px solid var(--coral);outline-offset:2px}
 .app{display:grid;grid-template-rows:auto auto minmax(0,1fr) auto;height:100%}
@@ -25,7 +27,7 @@ button:focus-visible{outline:3px solid var(--coral);outline-offset:2px}
 .brand{display:flex;align-items:center;gap:10px}
 .brand .tf{font-size:30px}
 .brand h1{font-size:26px;font-weight:800}
-.brand small{display:block;font:600 13px/1.3 Pretendard,sans-serif;color:#dbe5ff;margin-top:2px}
+.brand small{display:block;font:600 13px/1.3 NanumGothic,sans-serif;color:#dbe5ff;margin-top:2px}
 .head .sp{flex:1}
 .hbtn{display:inline-flex;align-items:center;gap:8px;min-height:42px;padding:0 16px;border-radius:12px;border:1.5px solid rgba(255,255,255,.5);background:rgba(255,255,255,.12);color:#fff;font-weight:700}
 .hbtn:hover{background:rgba(255,255,255,.22)}
@@ -53,7 +55,7 @@ button:focus-visible{outline:3px solid var(--coral);outline-offset:2px}
 .ic img{display:block;width:100%;height:100%;-webkit-user-drag:none}
 .nm{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px}
 .nm h3{font-size:20px;font-weight:600}
-.tag{font:700 12.5px/1 Pretendard,sans-serif;padding:5px 8px;border-radius:7px;white-space:nowrap}
+.tag{font:700 12.5px/1 NanumGothic,sans-serif;padding:5px 8px;border-radius:7px;white-space:nowrap}
 .tag.cur{background:var(--soft);color:var(--mute)}
 .tag.new{background:var(--soft);color:var(--blue)}
 .tag.upd{background:var(--coralbg);color:var(--coral)}

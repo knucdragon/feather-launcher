@@ -1,6 +1,6 @@
 [package]
 name = "feather-launcher"
-version = "0.3.1"
+version = "0.4.0"
 description = "깃털 런처 — 깃털x PC 프로그램 설치·업데이트"
 authors = ["knucdragon"]
 edition = "2021"
@@ -23,10 +23,12 @@ hex = "0.4"
 tokio = { version = "1", features = ["time"] }
 tauri-plugin-single-instance = "2"
 tauri-plugin-autostart = "2"
+base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"
 tauri-winrt-notification = "0.7"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp"] }
 
 [profile.release]
 codegen-units = 1
